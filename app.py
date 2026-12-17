@@ -60,7 +60,7 @@ def health(): return jsonify(ok=True, service="chat-gooz-panel")
 def login():
     if request.method=="POST":
         if not ADMIN_PASSWORD: flash("ابتدا ADMIN_PASSWORD را در محیط سرور تنظیم کن.")
-        elif secrets.compare_digest(request.form.get("password",""), ADMIN_PASSWORD):
+        elif secrets.compare_digest(request.form.get("password","").encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
             session.clear(); session["logged_in"]=True; return redirect(url_for("section",name="overview"))
         else: flash("رمز ورود صحیح نیست.")
     return render_template_string(LOGIN)
