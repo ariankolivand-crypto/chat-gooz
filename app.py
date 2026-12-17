@@ -21,7 +21,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS members(chat_id TEXT, user_id TEXT, name TEXT, role TEXT DEFAULT 'عضو', messages INTEGER DEFAULT 0, warnings INTEGER DEFAULT 0, last_seen TEXT, PRIMARY KEY(chat_id,user_id));
         CREATE TABLE IF NOT EXISTS admins(user_id TEXT PRIMARY KEY, name TEXT, role TEXT DEFAULT 'مدیر', permissions TEXT DEFAULT '[]');
         """)
-        defaults={"bot_enabled":"1","welcome_enabled":"1","leave_enabled":"0","group_closed":"0","sleep_mode":"0","warning_limit":"3","auto_delete_seconds":"0","night_lock":"0","language":"fa","theme":"light"}
+        defaults={"bot_enabled":"1","welcome_enabled":"1","leave_enabled":"0","group_closed":"0","sleep_mode":"0","warning_limit":"3","auto_delete_seconds":"0","night_lock":"0","auto_replies":"1","language":"fa","theme":"light"}
         for k,v in defaults.items(): c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",(k,v))
 init_db()
 
@@ -68,14 +68,73 @@ def login():
 @app.get("/logout")
 def logout(): session.clear(); return redirect(url_for("login"))
 
+def gap_send_text(chat_id, text):
+    token=os.environ.get("GAP_BOT_TOKEN","").strip()
+    if not token or not chat_id:
+        return False, "missing_token_or_chat_id"
+    from urllib.parse import urlencode
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError, URLError
+    data=urlencode({"chat_id":str(chat_id),"type":"text","data":str(text)[:3500]}).encode("utf-8")
+    req=Request("https://api.gap.im/sendMessage",data=data,headers={"token":token,"Content-Type":"application/x-www-form-urlencoded"},method="POST")
+    try:
+        with urlopen(req,timeout=12) as response:
+            raw=response.read(4096).decode("utf-8","replace")
+            if response.status==200:
+                return True, raw
+            return False, "http_"+str(response.status)
+    except HTTPError as e:
+        return False, "http_"+str(e.code)
+    except (URLError,TimeoutError) as e:
+        return False, type(e).__name__
+    except Exception as e:
+        return False, type(e).__name__
+
 @app.post("/webhook")
 def webhook():
-    payload=request.get_json(silent=True) or {}
-    # Preserve the raw event safely; do not assume undocumented Gap field names.
-    chat_id=payload.get("chat_id") or payload.get("chatId") or ""
-    user_id=payload.get("user_id") or payload.get("userId") or ""
-    body=payload.get("text") or payload.get("data") or json.dumps(payload,ensure_ascii=False)[:1200]
-    log("incoming",chat_id,user_id,body)
+    payload=request.get_json(silent=True)
+    if not isinstance(payload,dict):
+        payload=request.form.to_dict() or {}
+    chat_id=str(payload.get("chat_id") or payload.get("chatId") or "")
+    event_type=str(payload.get("type") or "unknown")
+    sender=payload.get("from") or {}
+    if isinstance(sender,str):
+        try: sender=json.loads(sender)
+        except Exception: sender={"name":sender}
+    if not isinstance(sender,dict): sender={}
+    user_id=str(sender.get("id") or payload.get("user_id") or payload.get("userId") or chat_id)
+    name=str(sender.get("name") or sender.get("username") or "کاربر")[:120]
+    raw_data=payload.get("data","")
+    data=raw_data
+    if isinstance(raw_data,str) and raw_data[:1] in ("{","["):
+        try: data=json.loads(raw_data)
+        except Exception: data=raw_data
+    body=data if isinstance(data,str) else json.dumps(data,ensure_ascii=False)
+    if event_type=="join":
+        with db() as conn:
+            conn.execute("INSERT INTO members(chat_id,user_id,name,role,last_seen) VALUES(?,?,?,'عضو',?) ON CONFLICT(chat_id,user_id) DO UPDATE SET name=excluded.name,last_seen=excluded.last_seen",(chat_id,user_id,name,datetime.now(timezone.utc).isoformat()))
+        log("join",chat_id,user_id,name)
+        cfg=setting_map()
+        if cfg.get("bot_enabled","1")=="1" and cfg.get("welcome_enabled","1")=="1":
+            gap_send_text(chat_id,"سلام "+name+"! به ربات CHAT GOOZ خوش آمدی.")
+    elif event_type=="leave":
+        log("leave",chat_id,user_id,name)
+        with db() as conn: conn.execute("UPDATE members SET last_seen=? WHERE chat_id=? AND user_id=?",(datetime.now(timezone.utc).isoformat(),chat_id,user_id))
+    elif event_type=="text":
+        text_body=str(body)
+        with db() as conn:
+            conn.execute("INSERT INTO members(chat_id,user_id,name,messages,last_seen) VALUES(?,?,?,1,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET name=excluded.name,messages=members.messages+1,last_seen=excluded.last_seen",(chat_id,user_id,name,datetime.now(timezone.utc).isoformat()))
+        log("incoming",chat_id,user_id,text_body)
+        cfg=setting_map()
+        if cfg.get("bot_enabled","1")=="1" and cfg.get("auto_replies","1")=="1":
+            normalized=text_body.strip().lower()
+            if normalized in ("/start","start","سلام","درود","hi","hello"):
+                reply="سلام "+name+"! پیام شما دریافت شد. برای راهنما، «راهنما» را بفرست."
+                gap_send_text(chat_id,reply)
+            elif normalized in ("راهنما","help","/help"):
+                gap_send_text(chat_id,"راهنمای CHAT GOOZ: پیام متنی بفرست تا دریافت آن ثبت شود. قابلیت‌های مدیریتی گروه هنوز به API جداگانه و مجوزهای لازم نیاز دارند.")
+    else:
+        log("incoming_"+event_type,chat_id,user_id,body)
     return jsonify(ok=True)
 
 @app.route("/", defaults={"name":"overview"}, methods=["GET"])
@@ -108,7 +167,7 @@ def section(name):
     fields=[("bot_enabled","فعال بودن ربات"),("welcome_enabled","پیام خوش‌آمدگویی"),("leave_enabled","پیام خروج اعضا"),("group_closed","بستن گروه"),("sleep_mode","حالت خواب"),("warning_limit","حداکثر اخطار"),("auto_delete_seconds","زمان حذف خودکار (ثانیه)")]
     settings_groups=[
       ("قفل‌ها و کنترل محتوا",[(k,v) for k,v in [("lock_text","قفل پیام متنی"),("lock_emoji","قفل ایموجی"),("lock_numbers","قفل عدد"),("lock_hashtag","قفل هشتگ"),("lock_keyboard","قفل کیبورد"),("lock_repeated","جلوگیری از پیام تکراری"),("lock_links","قفل لینک"),("lock_username","قفل آیدی و نام کاربری"),("lock_forward","قفل پیام فورواردی"),("lock_phone","قفل شماره تلفن"),("lock_ads","فیلتر تبلیغات"),("lock_media","قفل رسانه"),("lock_photo","قفل عکس"),("lock_video","قفل ویدیو"),("lock_voice","قفل پیام صوتی"),("lock_file","قفل فایل")]]),
-      ("اخطار و مدیریت اعضا",[(k,v) for k,v in [("warn_enabled","فعال‌سازی اخطار"),("kick_after_limit","اخراج پس از رسیدن به سقف اخطار"),("delete_banned_messages","حذف پیام کاربر مسدودشده"),("night_lock","قفل شبانه"),("anti_spam","ضد هرزنامه"),("anti_flood","محدودیت ارسال پشت‌سرهم")]]),
+      ("اخطار و مدیریت اعضا",[(k,v) for k,v in [("warn_enabled","فعال‌سازی اخطار"),("kick_after_limit","اخراج پس از رسیدن به سقف اخطار"),("delete_banned_messages","حذف پیام کاربر مسدودشده"),("night_lock","قفل شبانه"),("auto_replies","پاسخ‌گویی خودکار"),("anti_spam","ضد هرزنامه"),("anti_flood","محدودیت ارسال پشت‌سرهم")]]),
       ("گفتگو و سرگرمی",[(k,v) for k,v in [("public_speaker","سخنگوی عمومی"),("auto_replies","پاسخ‌گویی خودکار"),("fun_commands","بخش سرگرمی"),("learned_phrases","جمله‌های یادگرفتنی")]]),
       ("رسانه و پیام‌ها",[(k,v) for k,v in [("filter_sticker","فیلتر استیکر"),("filter_gif","فیلتر گیف"),("filter_music","فیلتر موسیقی"),("filter_documents","فیلتر سند و فایل"),("filter_edited","کنترل پیام ویرایش‌شده")]])
     ]
