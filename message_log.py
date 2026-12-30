@@ -113,8 +113,8 @@ def _list_messages(user_id=None, q=None, limit=200, offset=0):
         if user_id:
             args.append(str(user_id)); where.append("user_id = %s")
         if q:
-            args.append("%" + str(q).replace("%","\\%").replace("_","\\_") + "%")
-            where.append("text ILIKE %s ESCAPE '\\\\'")
+            args.append("%" + str(q) + "%")
+            where.append("text ILIKE %s")
         sql = "SELECT id,user_id,user_name,role,text,created_at FROM bot_messages"
         if where: sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id DESC LIMIT %s OFFSET %s"
