@@ -1,5 +1,6 @@
-"""Persistent user/bot message history for the Flask Rubika bot.
-Uses PostgreSQL when DATABASE_URL is configured, otherwise SQLite as a safe local fallback.
+"""Persistent user/bot message history.
+PostgreSQL is authoritative whenever DATABASE_URL is configured. SQLite is used only
+when DATABASE_URL is absent; database outages never silently fork the history.
 """
 import os
 import sqlite3
@@ -18,29 +19,27 @@ def _pg_connect():
 def _init():
     with _lock:
         if _db_url:
-            try:
-                with _pg_connect() as conn:
-                    conn.execute("""
-                        CREATE TABLE IF NOT EXISTS bot_messages (
-                            id BIGSERIAL PRIMARY KEY,
-                            user_id TEXT NOT NULL,
-                            user_name TEXT,
-                            role TEXT NOT NULL,
-                            text TEXT NOT NULL,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                        )
-                    """)
-                    conn.execute("CREATE INDEX IF NOT EXISTS bot_messages_user_idx ON bot_messages (user_id, id)")
-                return
-            except Exception as exc:
-                print("[messageLog] PostgreSQL init failed; using SQLite fallback:", str(exc))
-    os.makedirs(os.path.dirname(_sqlite_path) or ".", exist_ok=True)
-    with sqlite3.connect(_sqlite_path) as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS bot_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL,
-            user_name TEXT, role TEXT NOT NULL, text TEXT NOT NULL,
-            created_at TEXT NOT NULL)""")
-        conn.execute("CREATE INDEX IF NOT EXISTS bot_messages_user_idx ON bot_messages (user_id, id)")
+            with _pg_connect() as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS bot_messages (
+                        id BIGSERIAL PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        user_name TEXT,
+                        role TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS bot_messages_user_idx ON bot_messages (user_id, id)")
+            return
+        os.makedirs(os.path.dirname(_sqlite_path) or ".", exist_ok=True)
+        with sqlite3.connect(_sqlite_path) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS bot_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL,
+                user_name TEXT, role TEXT NOT NULL, text TEXT NOT NULL,
+                created_at TEXT NOT NULL)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS bot_messages_user_idx ON bot_messages (user_id, id)")
+
 
 _init()
 
@@ -53,16 +52,14 @@ def _add(user_id, user_name, role, text):
     values = (str(user_id), str(user_name) if user_name else None, role, str(text)[:20000])
     with _lock:
         if _use_pg():
-            try:
-                with _pg_connect() as conn:
-                    conn.execute("INSERT INTO bot_messages (user_id,user_name,role,text) VALUES (%s,%s,%s,%s)", values)
-                return
-            except Exception as exc:
-                print("[messageLog] PostgreSQL write failed; storing in SQLite fallback:", str(exc))
+            with _pg_connect() as conn:
+                conn.execute("INSERT INTO bot_messages (user_id,user_name,role,text) VALUES (%s,%s,%s,%s)", values)
+            return
         os.makedirs(os.path.dirname(_sqlite_path) or ".", exist_ok=True)
         with sqlite3.connect(_sqlite_path) as conn:
             conn.execute("INSERT INTO bot_messages (user_id,user_name,role,text,created_at) VALUES (?,?,?,?,?)",
                          values + (datetime.now(timezone.utc).isoformat(),))
+
 
 def log_user_message(user_id, user_name, text):
     try:
@@ -83,55 +80,48 @@ def update_user_name(user_id, user_name):
     values = (str(user_name)[:200], str(user_id))
     with _lock:
         if _use_pg():
-            try:
-                with _pg_connect() as conn:
-                    conn.execute("UPDATE bot_messages SET user_name = %s WHERE user_id = %s", values)
-                return
-            except Exception as exc:
-                print("[messageLog] PostgreSQL name update failed; trying SQLite fallback:", str(exc))
+            with _pg_connect() as conn:
+                conn.execute("UPDATE bot_messages SET user_name = %s WHERE user_id = %s", values)
+            return
         os.makedirs(os.path.dirname(_sqlite_path) or ".", exist_ok=True)
         with sqlite3.connect(_sqlite_path) as conn:
             conn.execute("UPDATE bot_messages SET user_name = ? WHERE user_id = ?", values)
 
 
+
 def _list_users():
     if _use_pg():
-        try:
-            with _pg_connect() as conn:
-                rows = conn.execute("""
-                    SELECT user_id, (array_agg(user_name ORDER BY id DESC)
-                    FILTER (WHERE user_name IS NOT NULL))[1] AS user_name,
-                    COUNT(*) AS count, MAX(created_at) AS last_at
-                    FROM bot_messages GROUP BY user_id ORDER BY MAX(id) DESC LIMIT 500
-                """).fetchall()
-            return [{"userId":r[0],"userName":r[1],"count":r[2],"lastAt":r[3].isoformat() if r[3] else None} for r in rows]
-        except Exception as exc:
-            print("[messageLog] PostgreSQL list users failed:", str(exc))
+        with _pg_connect() as conn:
+            rows = conn.execute("""
+                SELECT user_id, (array_agg(user_name ORDER BY id DESC)
+                FILTER (WHERE user_name IS NOT NULL))[1] AS user_name,
+                COUNT(*) AS count, MAX(created_at) AS last_at
+                FROM bot_messages GROUP BY user_id ORDER BY MAX(id) DESC LIMIT 500
+            """).fetchall()
+        return [{"userId":r[0],"userName":r[1],"count":r[2],"lastAt":r[3].isoformat() if r[3] else None} for r in rows]
     with sqlite3.connect(_sqlite_path) as conn:
         rows = conn.execute("""SELECT user_id, MAX(user_name), COUNT(*), MAX(created_at), MAX(id)
             FROM bot_messages GROUP BY user_id ORDER BY MAX(id) DESC LIMIT 500""").fetchall()
     return [{"userId":r[0],"userName":r[1],"count":r[2],"lastAt":r[3]} for r in rows]
 
+
 def _list_messages(user_id=None, q=None, limit=200, offset=0):
     limit = min(max(int(limit or 200), 1), 500)
     offset = max(int(offset or 0), 0)
     if _use_pg():
-        try:
-            where, args = [], []
-            if user_id:
-                args.append(str(user_id)); where.append(f"user_id = %s")
-            if q:
-                args.append("%" + str(q).replace("%","\\%").replace("_","\\_") + "%")
-                where.append("text ILIKE %s ESCAPE '\\\\'")
-            sql = "SELECT id,user_id,user_name,role,text,created_at FROM bot_messages"
-            if where: sql += " WHERE " + " AND ".join(where)
-            sql += " ORDER BY id DESC LIMIT %s OFFSET %s"
-            args.extend([limit, offset])
-            with _pg_connect() as conn:
-                rows = conn.execute(sql, args).fetchall()
-            return [{"id":r[0],"userId":r[1],"userName":r[2],"role":r[3],"text":r[4],"createdAt":r[5].isoformat()} for r in rows]
-        except Exception as exc:
-            print("[messageLog] PostgreSQL list messages failed:", str(exc))
+        where, args = [], []
+        if user_id:
+            args.append(str(user_id)); where.append("user_id = %s")
+        if q:
+            args.append("%" + str(q) + "%")
+            where.append("text ILIKE %s")
+        sql = "SELECT id,user_id,user_name,role,text,created_at FROM bot_messages"
+        if where: sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT %s OFFSET %s"
+        args.extend([limit, offset])
+        with _pg_connect() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [{"id":r[0],"userId":r[1],"userName":r[2],"role":r[3],"text":r[4],"createdAt":r[5].isoformat()} for r in rows]
     sql = "SELECT id,user_id,user_name,role,text,created_at FROM bot_messages"
     clauses, args = [], []
     if user_id: clauses.append("user_id=?"); args.append(str(user_id))
@@ -141,6 +131,7 @@ def _list_messages(user_id=None, q=None, limit=200, offset=0):
     with sqlite3.connect(_sqlite_path) as conn:
         rows = conn.execute(sql,args).fetchall()
     return [{"id":r[0],"userId":r[1],"userName":r[2],"role":r[3],"text":r[4],"createdAt":r[5]} for r in rows]
+
 
 _PAGE = r'''<!doctype html><html lang="fa" dir="rtl" data-look="glass"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#040405"><title>تاریخچه پیام‌های بات</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;700;800&display=swap" rel="stylesheet">

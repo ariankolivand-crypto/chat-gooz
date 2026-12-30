@@ -1,0 +1,32 @@
+name: Python runtime checks
+
+on:
+  push:
+    branches:
+      - hardening/render-runtime-db-security
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      ADMIN_PASSWORD: ci-test-password
+      ADMIN_SESSION_SECRET: ci-test-session-secret
+      MESSAGE_LOG_FILE: /tmp/chat-gooz-ci/messages.sqlite3
+      RUBIKA_BOT_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest
+      - name: Compile Python sources
+        run: python -m compileall -q .
+      - name: Validate Gunicorn configuration
+        run: gunicorn --check-config -c gunicorn.conf.py main:app
+      - name: Run runtime and panel tests
+        run: pytest -q
