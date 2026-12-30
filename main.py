@@ -23,7 +23,7 @@ BASE = f"https://botapi.rubika.ir/v3/{TOKEN}" if TOKEN else ""
 app = Flask(__name__)
 from message_log import register_message_routes, log_user_message, log_bot_reply
 import message_log as _mlog
-app.secret_key = os.getenv('ADMIN_SESSION_SECRET') or hashlib.sha256((os.getenv('ADMIN_PASSWORD', '') + '|rubika-admin-session-v1').encode()).hexdigest()
+app.secret_key = os.getenv('ADMIN_SESSION_SECRET') or os.urandom(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=True, PERMANENT_SESSION_LIFETIME=8 * 60 * 60)
 seen_offset = None
 stop_event = threading.Event()
@@ -446,24 +446,18 @@ def _coerce_setting(key, value):
 
 
 def _settings_run(sql, params=(), fetch=False):
-    """Runs one statement on PostgreSQL when it is configured, otherwise on SQLite."""
+    """Use exactly one configured store; never split PostgreSQL data into SQLite."""
     with _settings_lock:
         if _mlog._use_pg():
-            try:
-                with _mlog._pg_connect() as conn:
-                    cursor = conn.execute(sql, params)
-                    return cursor.fetchall() if fetch else None
-            except Exception as exc:
-                log.warning("Settings: PostgreSQL call failed (%s); using SQLite instead.", type(exc).__name__)
+            with _mlog._pg_connect() as conn:
+                cursor = conn.execute(sql, params)
+                return cursor.fetchall() if fetch else None
         os.makedirs(os.path.dirname(_mlog._sqlite_path) or ".", exist_ok=True)
-        conn = sqlite3.connect(_mlog._sqlite_path)
-        try:
+        with sqlite3.connect(_mlog._sqlite_path) as conn:
             cursor = conn.execute(sql.replace("%s", "?"), params)
             rows = cursor.fetchall() if fetch else None
             conn.commit()
             return rows
-        finally:
-            conn.close()
 
 
 def _settings_init():
@@ -528,19 +522,12 @@ def reply_allowed(chat_id, normal=False):
 
 def storage_status():
     if _mlog._use_pg():
-        try:
-            with _mlog._pg_connect() as conn:
-                conn.execute("SELECT 1").fetchall()
-            return {"kind": "postgresql", "persistent": True}
-        except Exception:
-            log.warning("DATABASE_URL is set but PostgreSQL is not reachable; SQLite is used.")
+        with _mlog._pg_connect() as conn:
+            conn.execute("SELECT 1").fetchall()
+        return {"kind": "postgresql", "persistent": True}
     return {"kind": "sqlite", "persistent": False}
 
-
-try:
-    _settings_init()
-except Exception:
-    log.exception("Could not prepare the control panel settings table; defaults will be used.")
+_settings_init()
 
 
 def admin_page_required(fn):
@@ -736,10 +723,7 @@ def _chat_activity_init():
     _settings_run("CREATE INDEX IF NOT EXISTS chat_activity_time ON chat_activity (created_at)")
 
 
-try:
-    _chat_activity_init()
-except Exception:
-    log.exception("Could not prepare the chat activity table.")
+_chat_activity_init()
 
 
 def message_kind(msg, text):
@@ -1015,10 +999,7 @@ def _guard_init():
     _settings_run("CREATE TABLE IF NOT EXISTS guard_deleted (ts BIGINT, chat_id TEXT, name TEXT, body TEXT, reason TEXT)")
 
 
-try:
-    _guard_init()
-except Exception:
-    log.exception("Could not prepare the group guard tables.")
+_guard_init()
 
 LINK_PATTERN = re.compile(
     r"(https?://|www\.|\b(?:t\.me|rubika\.ir)\b|\b[a-z0-9-]+\.(?:ir|com|net|org|me|info|xyz)\b)", re.I)
@@ -1893,10 +1874,7 @@ def _panel_init():
     )
 
 
-try:
-    _panel_init()
-except Exception:
-    log.exception("Could not prepare the panel account tables.")
+_panel_init()
 
 
 def panel_user_get(username):
@@ -2804,16 +2782,37 @@ def home():
 
 @app.get("/health")
 def health():
+    try:
+        storage = storage_status()
+    except Exception:
+        log.exception("Health check failed: configured database is unavailable.")
+        return jsonify({"ok": False, "service": "rubika-ai-chatbot",
+                        "database": "unavailable"}), 503
     return jsonify({"ok": True, "service": "rubika-ai-chatbot",
-                    "polling": bool(TOKEN), "faq_questions": len(FAQ)})
+                    "polling": bool(TOKEN), "faq_questions": len(FAQ),
+                    "storage": storage["kind"]})
+
+_worker_lock = threading.Lock()
+_worker_thread = None
 
 def start_worker():
-    threading.Thread(target=poll_loop, daemon=True).start()
+    """Start one polling thread per application process (Gunicorn is configured for one worker)."""
+    global _worker_thread
+    if not TOKEN:
+        log.warning("RUBIKA_BOT_TOKEN is missing; worker not started.")
+        return None
+    with _worker_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            return _worker_thread
+        _worker_thread = threading.Thread(
+            target=poll_loop, name="rubika-polling", daemon=True
+        )
+        _worker_thread.start()
+        return _worker_thread
 
 if __name__ == "__main__":
-    if TOKEN:
-        start_worker()
+    start_worker()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
 else:
-    if TOKEN:
-        start_worker()
+    # gunicorn.conf.py pins workers=1; this guard also prevents duplicate starts.
+    start_worker()
