@@ -241,17 +241,42 @@ PANEL_LOOK_BOOT = '<script>try{if(localStorage.getItem("panelLook")==="classic")
 PANEL_BG = '<div class="bg" aria-hidden="true"><i></i><i></i><i></i><i></i></div>'
 
 
+NAV_GROUPS = [
+    ("گروه", [("members", "/admin/members", "👥", "اعضا"), ("guard", "/admin/guard", "🔒", "قفل‌ها"),
+              ("chat", "/admin/chat", "💬", "گفتگو"), ("stats", "/admin/stats", "🚩", "گزارش تخلف")]),
+    ("ربات", [("control", "/admin/control", "🎛", "کنترل"), ("more", "/admin/more", "✨", "شخصیت و خوشامد"),
+              ("search", "/admin/search", "🔎", "جستجو")]),
+    ("پنل", [("main", "/admin", "🏠", "خانه"), ("dashboard", "/admin/dashboard", "📈", "آمار"),
+             ("users", "/admin/users", "🔑", "کاربران پنل"), ("backup", "/admin/backup", "💾", "پشتیبان")]),
+]
+NAV_CSS = """<style>
+.nv{position:sticky;top:env(safe-area-inset-top,0px);z-index:30;margin:8px auto;max-width:720px;padding:0 10px}
+.nv summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between;align-items:center;
+  background:#17171b;color:#fff;border:1px solid #ffffff1f;border-radius:16px;padding:12px 16px;font-weight:700}
+.nv summary::-webkit-details-marker{display:none}
+.nv .sheet{background:#17171b;border:1px solid #ffffff1f;border-radius:16px;margin-top:6px;padding:6px 12px 12px;
+  max-height:70vh;overflow-y:auto;color:#fff}
+.nv h4{margin:12px 4px 8px;font-size:13px;opacity:.6}
+.nv .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.nv .grid a{display:flex;gap:8px;align-items:center;padding:12px;border-radius:12px;background:#ffffff0d;
+  color:#fff;text-decoration:none;font-size:14px}
+.nv .grid a.active{background:#ffffff2b;outline:1px solid #ffffff55}
+.nv .out{display:block;text-align:center;margin-top:12px;color:#ff9b9b;text-decoration:none}
+</style>"""
+
+
 def _panel_nav(active):
-    items = [("main", "/admin", "پنل اصلی"), ("control", "/admin/control", "کنترل"),
-             ("dashboard", "/admin/dashboard", "داشبورد"), ("users", "/admin/users", "کاربران"),
-             ("members", "/admin/members", "اعضا"), ("guard", "/admin/guard", "قفل‌ها"), ("more", "/admin/more", "بیشتر"), ("search", "/admin/search", "جستجو"), ("chat", "/admin/chat", "گفتگو"), ("backup", "/admin/backup", "پشتیبان"),
-             ("history", "/admin/chat-messages", "تاریخچه")]
-    links = "".join(
-        '<a href="%s"%s>%s</a>' % (href, ' class="active" aria-current="page"' if key == active else "", label)
-        for key, href, label in items)
-    return ('<header class="topbar"><div class="brand"><i></i>بات روبیکا</div>'
-            '<nav class="tabs" aria-label="بخش‌های پنل"><span class="ind"></span>' + links + '</nav>'
-            '<a class="btn small ghost logout" href="/admin/logout">خروج</a></header>')
+    current, groups = "منو", ""
+    for title, items in NAV_GROUPS:
+        links = ""
+        for key, href, icon, label in items:
+            if key == active:
+                current = icon + " " + label
+            links += '<a href="%s"%s><span>%s</span>%s</a>' % (
+                href, ' class="active" aria-current="page"' if key == active else "", icon, label)
+        groups += '<h4>%s</h4><div class="grid">%s</div>' % (title, links)
+    return (NAV_CSS + '<details class="nv"><summary><span>' + current + '</span><span>☰ منو</span></summary>'
+            '<div class="sheet">' + groups + '<a class="out" href="/admin/logout">خروج از پنل</a></div></details>')
 
 
 def _panel_page(title, active, body, script="", extra_css="", main_class="wrap"):
@@ -682,7 +707,25 @@ def find_answer(question):
             best_score, best_answer = score, answer
     return best_answer if best_score >= threshold else None
 
+PERSIAN_LETTER = "[\u0621-\u063a\u0641-\u064a\u067e\u0686\u0698\u06a9\u06af\u06cc]"
+
+
+def styled(text):
+    """The bot's chosen writing style («فونت»); the dot reply and links are not affected."""
+    try:
+        font = extra_get().get("font")
+    except Exception:
+        return text
+    if font not in ("broken", "stretched") or len(text) > 1500:
+        return text
+    if font == "stretched":   # lengthen the last letter of every word
+        text = re.sub("(%s)(?!%s)" % (PERSIAN_LETTER, PERSIAN_LETTER), lambda m: m.group(1) * 3, text)
+    return re.sub("(?<=%s)(?=%s)" % (PERSIAN_LETTER, PERSIAN_LETTER), "\u200d\u200c", text)
+
+
 def api(method, payload=None):
+    if method == "sendMessage" and payload and payload.get("text"):
+        payload = {**payload, "text": styled(payload["text"])}
     if not TOKEN:
         raise RuntimeError("RUBIKA_BOT_TOKEN is not configured")
 
@@ -950,6 +993,34 @@ def record_group_if_present(update, msg, chat_id):
     return group_registry[str(chat_id)]
 
 
+def save_group(chat_id):
+    info = group_registry.get(str(chat_id))
+    if not info:
+        return
+    try:
+        _settings_run("INSERT INTO guard_groups (chat_id, data) VALUES (%s, %s) "
+                      "ON CONFLICT (chat_id) DO UPDATE SET data = EXCLUDED.data",
+                      (str(chat_id), json.dumps(info, ensure_ascii=False, default=str)))
+    except Exception:
+        log.exception("Could not save a group.")
+
+
+def load_groups():
+    """Restores saved groups, plus any group that is only known from older records."""
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_groups (chat_id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+    for chat, data in _settings_run("SELECT chat_id, data FROM guard_groups", fetch=True) or []:
+        group_registry[chat] = json.loads(data)
+    for table in ("guard_members", "guard_owner", "chat_activity"):
+        for (chat,) in _settings_run("SELECT DISTINCT chat_id FROM " + table, fetch=True) or []:
+            if str(chat).startswith("g0") and chat not in group_registry:
+                group_registry[chat] = {"chat_id": chat, "title": "", "last_seen": 0}
+
+
+def group_label(chat):
+    title = str(group_registry.get(chat, {}).get("title") or "")
+    return title or "گروه …" + str(chat)[-6:]
+
+
 def record_group_message(update, msg, chat_id, group_info):
     """Keep a bounded in-memory log for the authenticated admin dashboard."""
     message_id = str(msg.get("message_id") or "")
@@ -1011,6 +1082,14 @@ def _guard_init():
     _settings_run("CREATE TABLE IF NOT EXISTS guard_chatlog (ts BIGINT, chat_id TEXT, message_id TEXT, "
                   "user_id TEXT, name TEXT, body TEXT, reply_to TEXT, from_bot INTEGER)")
     _settings_run("CREATE TABLE IF NOT EXISTS guard_names (user_id TEXT PRIMARY KEY, name TEXT NOT NULL)")
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_admins (chat_id TEXT, user_id TEXT, PRIMARY KEY (chat_id, user_id))")
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_reports (ts BIGINT, chat_id TEXT, reporter TEXT, target TEXT, body TEXT)")
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_scores (chat_id TEXT, user_id TEXT, name TEXT, "
+                  "points INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))")
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_photos (kind TEXT, file_id TEXT, PRIMARY KEY (kind, file_id))")
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_affection (chat_id TEXT, sender TEXT, target TEXT, "
+                  "total INTEGER NOT NULL, PRIMARY KEY (chat_id, sender, target))")
+    _settings_run("CREATE TABLE IF NOT EXISTS guard_optout (user_id TEXT PRIMARY KEY)")
     _settings_run("CREATE TABLE IF NOT EXISTS guard_extra (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
     _settings_run("CREATE TABLE IF NOT EXISTS guard_deleted (ts BIGINT, chat_id TEXT, name TEXT, body TEXT, reason TEXT)")
 
@@ -1130,7 +1209,7 @@ def _guard_warn(chat, user, why):
     _guard_say(chat, notice)
 
 
-EXTRA_DEFAULTS = {"welcome": "", "rules": "", "replies": "", "night_from": "", "night_to": "", "flood": 0, "mood": "fun", "persona": ""}
+EXTRA_DEFAULTS = {"welcome": "", "rules": "", "replies": "", "night_from": "", "night_to": "", "flood": 0, "mood": "fun", "persona": "", "font": ""}
 FUN = {"فال": ["امروز خبر خوبی می‌شنوی.", "کمی صبر کن؛ کارت درست می‌شود.", "یک دوست قدیمی یادت می‌کند."],
        "جوک": ["به ساعت گفتم عجله نکن، گفت دست خودم نیست، عقربه‌هام می‌دوند.",
                "معلم: چرا دیر آمدی؟ شاگرد: تابلو گفته بود آهسته، مدرسه!"]}
@@ -1249,6 +1328,213 @@ def ai_answer(question, history=(), image=None, search=False):
     return answer[:3000] or None
 
 
+HELP_TEXT = ("📖 راهنما\nچت گوز … ← گفتگو\nچت گوز سرچ … ← جستجو\nریپلای روی ویس: چت گوز متن\n"
+             "مسابقه ← سؤال\nامتیازها ← جدول\nریپلای + گزارش ← خبر به مدیر\nقوانین، فال\nسرگرمی ← لیست سرگرمی‌ها")
+QUIZ = [("پایتخت ژاپن کجاست؟", "توکیو"), ("بزرگ‌ترین سیاره منظومه شمسی؟", "مشتری"),
+        ("حاصل ۷ ضربدر ۸؟", "56"), ("شاعر شاهنامه کیست؟", "فردوسی"), ("سریع‌ترین حیوان خشکی؟", "یوزپلنگ"),
+        ("پایتخت ایتالیا کجاست؟", "رم"), ("یک سال کبیسه چند روز است؟", "366")]
+_quiz = {}
+
+
+def guard_games(chat, word, message_id, user, name, replied):
+    if word == "راهنما":
+        _guard_say(chat, HELP_TEXT, message_id)
+    elif word == "گزارش" and replied:
+        rows = _settings_run("SELECT name, body FROM guard_chatlog WHERE chat_id = %s AND message_id = %s",
+                             (chat, replied), fetch=True)
+        target, body = rows[0] if rows else ("نامشخص", "پیام قدیمی")
+        _settings_run("INSERT INTO guard_reports (ts, chat_id, reporter, target, body) VALUES (%s, %s, %s, %s, %s)",
+                      (int(time.time()), chat, str(name), target, body[:300]))
+        _guard_say(chat, "🚩 گزارش ثبت شد و مدیر در پنل می‌بیند.", message_id)
+    elif word == "مسابقه":
+        if chat not in _quiz:
+            _quiz[chat] = QUIZ[uuid.uuid4().int % len(QUIZ)]
+        _guard_say(chat, "❓ " + _quiz[chat][0], message_id)
+    elif word == "امتیازها":
+        rows = _settings_run("SELECT name, points FROM guard_scores WHERE chat_id = %s ORDER BY points DESC LIMIT 10",
+                             (chat,), fetch=True) or []
+        _guard_say(chat, "🏆 امتیازها\n" + ("\n".join("%s: %s" % (r[0], r[1]) for r in rows) or "هنوز امتیازی نیست."),
+                   message_id)
+    elif chat in _quiz and word.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")) == normalize(_quiz[chat][1]):
+        del _quiz[chat]
+        _settings_run("INSERT INTO guard_scores (chat_id, user_id, name, points) VALUES (%s, %s, %s, 1) "
+                      "ON CONFLICT (chat_id, user_id) DO UPDATE SET points = guard_scores.points + 1, "
+                      "name = EXCLUDED.name", (chat, user, str(name)[:80]))
+        _guard_say(chat, "🎉 آفرین %s! یک امتیاز گرفتی." % name, message_id)
+    else:
+        return False
+    return True
+
+
+def transcribe(file_id):
+    """Speech to text for a Rubika voice file (up to 5 MB)."""
+    try:
+        result = api("getFile", {"file_id": str(file_id)}) or {}
+        data = result.get("data") if isinstance(result.get("data"), dict) else result
+        audio = requests.get(data["download_url"], timeout=20)
+        audio.raise_for_status()
+        if len(audio.content) > 5_000_000:
+            return None
+        response = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions", timeout=60,
+            headers={"Authorization": "Bearer " + os.getenv("GROQ_API_KEY", "").strip()},
+            data={"model": os.getenv("GROQ_AUDIO_MODEL", "whisper-large-v3-turbo"), "language": "fa"},
+            files={"file": ("voice.ogg", audio.content)})
+        response.raise_for_status()
+        return (response.json().get("text") or "").strip()[:3000]
+    except Exception as exc:
+        log.warning("Transcription failed: %s", type(exc).__name__ + " " + str(exc)[:150])
+        return None
+
+
+def is_guard_admin(chat, user):
+    return bool(_settings_run("SELECT 1 FROM guard_admins WHERE chat_id = %s AND user_id = %s", (chat, user), fetch=True))
+
+
+CHALLENGES = """با کی برای همیشه خدافظی کردی؟
+از ارتفاع می‌ترسی یا دریا؟
+آخرین بار کی از ته دل خندیدی؟
+اولین عشقت هنوز یادته؟
+دلت برای کی تنگ شده؟
+آخرین دروغی که گفتی چی بود؟
+از تنهایی می‌ترسی یا تاریکی؟
+شب‌بیداری یا سحرخیز؟
+پول یا آرامش؟
+آخرین بار برای چی گریه کردی؟
+اگه برگردی عقب چی رو عوض می‌کنی؟
+کی تو این گروه بیشتر می‌خندونتت؟
+بزرگ‌ترین ترست چیه؟
+قهر می‌کنی یا حرف می‌زنی؟
+بدترین عادتت چیه؟
+آخرین آهنگی که گوش دادی چی بود؟
+یه خاطره خجالت‌آور تعریف کن.
+اگه یه روز نامرئی بشی چی کار می‌کنی؟
+دریا یا جنگل؟
+کی آخرین بار دلتو شکست؟
+چی فوراً عصبانیت می‌کنه؟
+بهترین روز زندگیت کدوم بود؟
+گذشته رو ببینی یا آینده رو؟
+اسم مخاطبی که بیشتر باهاش حرف می‌زنی چی سیو شده؟
+زود می‌بخشی یا کینه‌ای هستی؟
+چه غذایی رو اصلاً نمی‌تونی بخوری؟
+بچگی می‌خواستی چی کاره بشی؟
+الان دقیقاً به چی فکر می‌کنی؟
+رفیق یا خانواده، با کی راحت‌تری؟
+یه چیزی بگو که کسی تو گروه نمی‌دونه.
+الان روی کی کراش داری؟ حرف اول اسمش رو بگو.
+اکست برگرده قبولش می‌کنی؟
+هنوز پروفایل اکستو چک می‌کنی؟
+دوست‌دختر یا دوست‌پسرت گوشیتو بگیره، از چی می‌ترسی؟
+آخرین بار کی به اکست فکر کردی؟
+تا حالا به کراشت گفتی دوستش داری؟
+چرا با اکست کات کردی؟
+تو رابطه حسودی یا بی‌خیال؟
+کراشت همین الان پیام بده چی جواب می‌دی؟
+تا حالا دو نفر رو هم‌زمان دوست داشتی؟
+بدترین کاری که اکست باهات کرد چی بود؟
+اولین قرارت کجا بود؟
+کی تو رابطه بیشتر ناز می‌کنه، تو یا اون؟
+شده برای جلب توجه کراشت استوری بذاری؟
+دوست‌دختر/دوست‌پسر پولدار یا بامزه؟""".split("\n")
+FUN_PROMPTS = {
+    "دقت": "یک «دقت کردین …؟» تازه و بامزه درباره زندگی روزمره بنویس؛ مثلاً: دقت کردین یه تخمه تلخ "
+           "که بخوری، پنجاه تا تخمه سالم هم بعدش بخوری مزه‌ش نمی‌ره؟",
+    "جوک": "یک جوک کوتاه و مودبانه تعریف کن.",
+    "بیو": "سه بیوی کوتاه و خاص برای پروفایل بنویس.", "پ ن پ": "یک شوخی «پ ن پ» تازه بنویس.",
+    "دانستنی": "یک دانستنی جالب و مطمئن بگو.", "فکت": "یک فکت کوتاه و مطمئن علمی بگو.",
+    "انگیزشی": "یک جمله انگیزشی کوتاه از خودت بنویس و به کسی نسبت نده.",
+    "چیستان": "یک چیستان بگو و جوابش را آخر پیام بنویس.", "داستان": "یک داستان خیلی کوتاه و تازه بنویس.",
+    "تکست": "یک تکست کوتاه و قشنگ از خودت بنویس.", "خاطره": "یک خاطره خیالی بامزه تعریف کن و بگو خیالی است.",
+}
+RELIGIOUS = ("دعا", "حدیث", "خطبه", "فال حافظ", "فال انبیا")   # only the owner's own texts
+FUN_MENU = ("🎳 سرگرمی\n" + " • ".join(list(FUN_PROMPTS) + ["کراش سنج", "چالش", "تاس", "فال", "بپرس", "فتوگرافی", "بکگراند"] + list(RELIGIOUS))
+            + "\nکلمه را تنها بنویسید.")
+
+
+_recent_challenges = {}
+
+
+def new_challenge(chat, online=False):
+    """A fresh AI question about the player's own life; falls back to the ready-made list."""
+    recent = _recent_challenges.setdefault(chat, [])
+    prompt = ("یک سؤال چالشی کوتاه و محاوره‌ای برای بازی گروهی درباره زندگی شخصی خودِ جواب‌دهنده بپرس "
+              "(حتماً درباره کراش، دوست‌دختر یا دوست‌پسر، اکس یا رابطه عاشقانه باشد). می‌تواند تند و پررو و کمی بی‌ادبانه باشد، "
+              "ولی جنسی، توهین قومی و مذهبی، کار خطرناک یا درخواست رمز و آدرس و شماره ممنوع است. "
+              "درباره زندگی خصوصی آدم واقعی دیگری چیزی نگو. فقط متن خود سؤال را بنویس. "
+              "این‌ها تکرار نشوند: " + " | ".join(recent[-15:]))
+    if online:
+        prompt = "سرچ کن که الان چه سؤال‌های چالشی در اینترنت محبوب است و با الهام از آن‌ها: " + prompt
+    answer = ai_answer(prompt, search=online)
+    if not answer or answer.startswith(("الان نتوانستم", "سهمیه امروز")):
+        pool = CHALLENGES[30:] if uuid.uuid4().int % 5 else CHALLENGES[:30]   # 4 of 5 about love
+        answer = pool[uuid.uuid4().int % len(pool)]
+    answer = answer.strip()[:300]
+    recent.append(answer[:80])
+    del recent[:-30]
+    number = uuid.uuid4().int % 90000 + 1
+    return "⌯ #CHALECH\n\n%s%d.%s" % ("🌻🧪🎯🌙🍀🔥"[number % 6], number, answer)
+
+
+SWEET_WORDS = ("قربون", "قربان", "فدات", "فدای", "عشقم", "نفسم", "عزیزم", "دوست دارم", "دوستت دارم",
+               "دلم برات", "بوس", "جیگر", "قشنگم", "خوشگلم", "عاشقتم")
+SWEET_EMOJI = ("❤", "😍", "😘", "🥰", "💋", "💘", "💕")
+
+
+def _squeeze(value):      # «قربونتتت» and «دوستتتت دارم» still match
+    return re.sub(r"(.)\1+", r"\1", normalize(value))
+
+
+def is_sweet(text):
+    plain = _squeeze(text)
+    return any(_squeeze(word) in plain for word in SWEET_WORDS) or any(e in text for e in SWEET_EMOJI)
+
+
+def message_author(chat, message_id):
+    rows = _settings_run("SELECT user_id, name FROM guard_chatlog WHERE chat_id = %s AND message_id = %s",
+                         (chat, message_id), fetch=True) if message_id else []
+    return (rows[0][0], rows[0][1]) if rows and rows[0][0] != "bot" else (None, None)
+
+
+def opted_out(user):
+    return bool(_settings_run("SELECT 1 FROM guard_optout WHERE user_id = %s", (user,), fetch=True))
+
+
+def crush_meter(chat, text, message_id, user, name, replied):
+    """Counts sweet replies between two members and answers «کراش سنج». True when answered."""
+    word = normalize(text)
+    if word in ("کراش سنج خاموش", "کراش سنج روشن"):
+        _settings_run("DELETE FROM guard_optout WHERE user_id = %s", (user,))
+        if word.endswith("خاموش"):
+            _settings_run("INSERT INTO guard_optout (user_id) VALUES (%s)", (user,))
+            _settings_run("DELETE FROM guard_affection WHERE sender = %s OR target = %s", (user, user))
+        _guard_say(chat, "✅ انجام شد.", message_id)
+        return True
+    target, target_name = message_author(chat, replied)
+    asked = word in ("کراش سنج", "کراشسنج")
+    if not asked:
+        if target and target != user and is_sweet(text) and not opted_out(user) and not opted_out(target):
+            _settings_run("INSERT INTO guard_affection (chat_id, sender, target, total) VALUES (%s, %s, %s, 1) "
+                          "ON CONFLICT (chat_id, sender, target) DO UPDATE SET total = guard_affection.total + 1",
+                          (chat, user, target))
+        return False
+    if not target or target == user:
+        _guard_say(chat, "روی پیام یک نفر دیگر ریپلای کنید و بنویسید «کراش سنج».", message_id)
+    elif opted_out(user) or opted_out(target):
+        _guard_say(chat, "یکی از شما کراش‌سنج را خاموش کرده است.", message_id)
+    else:
+        def count(a, b):
+            rows = _settings_run("SELECT total FROM guard_affection WHERE chat_id = %s AND sender = %s "
+                                 "AND target = %s", (chat, a, b), fetch=True)
+            return rows[0][0] if rows else 0
+        mine, theirs = count(user, target), count(target, user)
+        percent = min(99, round(100 * (1 - 0.88 ** (mine + theirs))))
+        comment = ("فعلاً هیچ خبری نیست 😐" if percent == 0 else "یه چیزایی داره شروع می‌شه 👀" if percent < 40
+                   else "اوه اوه، بوی دود میاد 🔥" if percent < 75 else "دیگه تابلو شدین! 💍")
+        _guard_say(chat, "💘 کراش‌سنج (شوخی)\n%s و %s: %s٪\nقربون‌صدقه: %s → %s | %s → %s\n%s"
+                   % (name, target_name, percent, name, mine, target_name, theirs, comment), message_id)
+    return True
+
+
 def guard_chat(chat, text, message_id, name, first, user="", replied=""):
     """Welcome, rules, custom replies and fun. Returns True when something was answered."""
     cfg, word = extra_get(), normalize(text)
@@ -1257,7 +1543,15 @@ def guard_chat(chat, text, message_id, name, first, user="", replied=""):
     if word == "قوانین" and cfg["rules"]:
         _guard_say(chat, cfg["rules"], message_id)
         return True
+    if crush_meter(chat, text, message_id, user, name, replied):
+        return True
+    if guard_games(chat, word, message_id, user, name, replied):
+        return True
     question = ai_question(text)
+    if question in ("متن", "به متن", "متن ویس") and _chat_files.get((chat, replied)):
+        spoken = transcribe(_chat_files[(chat, replied)])
+        _guard_say(chat, "🎙 " + spoken if spoken else "نتوانستم این ویس را به متن تبدیل کنم.", message_id)
+        return True
     if question == "" and (_chat_files.get((chat, str(message_id))) or _chat_files.get((chat, replied))):
         question = "این عکس را توضیح بده"
     quoted = _bot_messages.get((chat, replied)) if replied else None
@@ -1282,21 +1576,65 @@ def guard_chat(chat, text, message_id, name, first, user="", replied=""):
                 {"role": "assistant", "content": answer[:500]}])[-12:])
             _guard_say(chat, answer, message_id, remember=True)
             return True
-    for line in cfg["replies"].split("\n"):
-        key, sep, answer = line.partition("=")
-        if sep and word and normalize(key) == word and answer.strip():
-            _guard_say(chat, answer.strip(), message_id)
+    pairs = [line.partition("=") for line in cfg["replies"].split("\n")]
+    matches = [a.strip() for k, sep, a in pairs if sep and word and normalize(k) == word and a.strip()]
+    if matches:   # several lines with the same key: pick one at random
+        _guard_say(chat, matches[uuid.uuid4().int % len(matches)], message_id)
+        return True
+    if word == "بپرس":
+        rows = _settings_run("SELECT body FROM guard_chatlog WHERE chat_id = %s AND message_id = %s",
+                             (chat, replied), fetch=True) if replied else []
+        count = len([line for line in rows[0][0].split("\n") if line.strip()]) if rows else 0
+        _guard_say(chat, "🔢 %s" % (uuid.uuid4().int % count + 1) if count > 1 else
+                   "روی یک متن چند خطی ریپلای کنید و بنویسید «بپرس».", message_id)
+        return True
+    if word in ("ثبت فتوگرافی", "ثبت بکگراند") and (user == guard_owner_of(chat) or is_guard_admin(chat, user)):
+        file_id = _chat_files.get((chat, str(message_id))) or _chat_files.get((chat, replied))
+        if file_id:
+            _settings_run("INSERT INTO guard_photos (kind, file_id) VALUES (%s, %s) "
+                          "ON CONFLICT (kind, file_id) DO NOTHING", (word.split()[1], file_id))
+        _guard_say(chat, "✅ عکس ثبت شد." if file_id else "عکس را دوباره بفرستید و رویش ریپلای کنید.", message_id)
+        return True
+    if word in ("فتوگرافی", "بکگراند"):
+        photos = _settings_run("SELECT file_id FROM guard_photos WHERE kind = %s", (word,), fetch=True) or []
+        if not photos:
+            _guard_say(chat, "هنوز عکسی ثبت نشده؛ مدیر روی یک عکس بنویسد «ثبت %s»." % word, message_id)
             return True
+        try:
+            api("sendFile", {"chat_id": chat, "file_id": photos[uuid.uuid4().int % len(photos)][0],
+                             "reply_to_message_id": str(message_id)})
+        except Exception:
+            log.exception("Could not send a stored photo.")
+            _guard_say(chat, "نتوانستم عکس را بفرستم.", message_id)
+        return True
+    if word in ("سرگرمی", "راهنمای سرگرمی"):
+        _guard_say(chat, FUN_MENU, message_id)
+        return True
+    if word in ("چالش", "چالش اینترنتی"):
+        _guard_say(chat, new_challenge(chat, word != "چالش"), message_id, remember=True)
+        return True
+    if word == "تاس":
+        _guard_say(chat, "🎲 %s" % (uuid.uuid4().int % 6 + 1), message_id)
+        return True
+    if word in [normalize(name) for name in RELIGIOUS]:
+        _guard_say(chat, "هنوز متنی برای «%s» ثبت نشده است." % word, message_id)
+        return True
+    for name, prompt in FUN_PROMPTS.items():
+        if word == normalize(name):
+            answer = ai_answer(prompt + " تکراری نباشد.") or (FUN.get(name) or [None])[0]
+            if answer:
+                _guard_say(chat, answer, message_id, remember=True)
+                return True
     if word in FUN:
         _guard_say(chat, FUN[word][int(time.time()) % len(FUN[word])], message_id)
         return True
     return False
 
 
-def guard_command(chat, msg, text, message_id):
+def guard_command(chat, msg, text, message_id, actor):
     """Owner commands sent as a reply. Returns True when the text was a command."""
     words = normalize(text).split()
-    if not words or words[0] not in ("حذف", "اخطار", "سکوت", "بن", "آزاد"):
+    if not words or words[0] not in ("حذف", "اخطار", "سکوت", "بن", "آزاد", "ادمین", "برکنار"):
         return False
     command = words[0]
     if len(words) > (2 if command == "سکوت" else 1) or (len(words) == 2 and not words[1].isdecimal()):
@@ -1307,6 +1645,11 @@ def guard_command(chat, msg, text, message_id):
     rows = _settings_run("SELECT user_id FROM guard_msgs WHERE chat_id = %s AND message_id = %s",
                          (chat, replied), fetch=True)
     target = rows[0][0] if rows else None
+    is_owner = actor == guard_owner_of(chat)
+    if not is_owner and (command not in ("حذف", "اخطار", "سکوت")
+                         or (target and (target == guard_owner_of(chat) or is_guard_admin(chat, target)))):
+        _guard_say(chat, "این کار فقط از مالک برمی‌آید.", message_id)
+        return True
     try:
         if command == "حذف":
             api("deleteMessage", {"chat_id": chat, "message_id": replied})
@@ -1319,8 +1662,15 @@ def guard_command(chat, msg, text, message_id):
             return True
         name = _guard_member(chat, target)[2]
         where = " WHERE chat_id = %s AND user_id = %s"
-        if command == "اخطار":
-            _guard_warn(chat, target, "از طرف مالک.")
+        if command in ("ادمین", "برکنار"):
+            add = command == "ادمین"
+            _settings_run("DELETE FROM guard_admins" + where, (chat, target))
+            if add:
+                _settings_run("INSERT INTO guard_admins (chat_id, user_id) VALUES (%s, %s)", (chat, target))
+            _settings_run("UPDATE guard_members SET exempt = %s" + where, (int(add), chat, target))
+            _guard_say(chat, "%s %s" % (name, "ادمین ربات شد (حذف، اخطار، سکوت)." if add else "دیگر ادمین ربات نیست."))
+        elif command == "اخطار":
+            _guard_warn(chat, target, "از طرف مدیر.")
         elif command == "سکوت":
             minutes = int(words[1]) if len(words) == 2 else get_settings()["mute_minutes"]
             minutes = max(1, min(minutes, 10080))
@@ -1344,7 +1694,11 @@ def guard_command(chat, msg, text, message_id):
 def guard_process(chat_id, sender_id, sender_name, msg, text, message_id, edited=False):
     """Handles ownership and locks. Returns True when the message needs no other reply."""
     chat, user = str(chat_id), str(sender_id)
-    if not is_group_chat(chat) or str(msg.get("sender_type") or "").lower() == "bot":
+    if str(msg.get("sender_type") or "").lower() == "bot":
+        return False
+    if not is_group_chat(chat):   # keep private messages so the panel can answer them
+        if not edited:
+            chat_log(chat, message_id, user, sender_name, text or "[فایل/رسانه]", msg.get("reply_to_message_id"))
         return False
     now = datetime.now(timezone.utc).isoformat()
     count = 0 if edited else 1
@@ -1384,7 +1738,8 @@ def guard_process(chat_id, sender_id, sender_name, msg, text, message_id, edited
             _chat_files.pop(next(iter(_chat_files)))
 
     owner = guard_owner_of(chat)
-    if owner == user and not edited and guard_command(chat, msg, text, message_id):
+    if (not edited and owner and (owner == user or is_guard_admin(chat, user))
+            and guard_command(chat, msg, text, message_id, user)):
         return True
     # Without a registered owner nothing is deleted, so the owner can never be punished by mistake.
     if not owner or owner == user:
@@ -1516,6 +1871,7 @@ def handle_update(update):
         log.exception("Could not save message to history.")
     if group_info and msg:
         record_group_message(update, msg, chat_id, group_info)
+        save_group(chat_id)
     try:
         changed = update.get("updated_message") or {}
         if changed:
@@ -1642,24 +1998,22 @@ def poll_loop():
             time.sleep(5)
 
 
-ADMIN_BODY = r'''<section class="hero"><h1>پنل مدیریت بات روبیکا</h1><p>پیام‌های دریافتی گروه‌های شناسایی‌شده؛ حداکثر ۵۰۰ پیام اخیر.</p></section>
-<section class="card"><h2>ارسال پیام به‌عنوان بات</h2><p class="muted">پیام مستقیماً با حساب بات روبیکا ارسال می‌شود و به پاسخ خودکار «چت گوز» وابسته نیست.</p><label class="field">انتخاب گروه شناخته‌شده<select id="sendGroup"><option value="">در حال بارگذاری گروه‌ها...</option></select></label><label class="field">یا شناسه مقصد (chat_id)<input id="sendChatId" maxlength="128" placeholder="شناسه گروه یا کاربر"></label><label class="field">متن پیام<textarea id="sendText" rows="4" maxlength="4096" placeholder="پیام موردنظر..."></textarea></label><div class="actions-row"><button class="btn primary small" id="sendButton" type="button" onclick="sendAdminMessage()">ارسال پیام</button><span id="sendStatus" class="status-line muted"></span></div></section>
-<div class="actions-row">
-<button class="btn primary small" onclick="loadMessages()">بروزرسانی پیام‌ها</button>
-<button class="btn ghost small" onclick="loadGroups()">فهرست گروه‌ها</button>
-</div>
-<div id="status" class="status-line muted">در حال دریافت اطلاعات...</div>
-<section id="messages"></section>
-<section id="groups" hidden></section>'''
+ADMIN_BODY = r'''<section class="hero"><h1>پنل مدیریت چت گوز</h1><p>همه بخش‌ها در دکمه «☰ منو» بالای صفحه هستند.</p></section>
+<section class="card"><h2>گروه‌های ربات</h2><div id="list">در حال دریافت…</div></section>
+<a class="card" href="/admin/chat"><h2>💬 گفتگو و ارسال پیام</h2></a>'''
 ADMIN_SCRIPT = r'''
-const statusEl=document.getElementById('status'),messagesEl=document.getElementById('messages'),groupsEl=document.getElementById('groups');
-async function loadSendGroups(){const sel=document.getElementById('sendGroup');if(!sel)return;try{const r=await fetch('/admin/groups',{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||'خطا');sel.replaceChildren(new Option('انتخاب از فهرست گروه‌ها',''));for(const g of (d.groups||[])){sel.add(new Option((g.title||'گروه بدون نام')+' — '+g.chat_id,g.chat_id))}}catch(e){sel.replaceChildren(new Option('فهرست گروه‌ها در دسترس نیست؛ شناسه را دستی وارد کن',''))}}
-async function sendAdminMessage(){const sel=document.getElementById('sendGroup'),manual=document.getElementById('sendChatId'),box=document.getElementById('sendText'),btn=document.getElementById('sendButton'),status=document.getElementById('sendStatus');const chat_id=(manual.value.trim()||(sel&&sel.value)||'').trim(),message=box.value.trim();if(!chat_id){status.textContent='ابتدا گروه یا شناسه مقصد را انتخاب کن.';return}if(!message){status.textContent='متن پیام خالی است.';return}btn.disabled=true;status.textContent='در حال ارسال...';try{const r=await fetch('/admin/send-message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id,text:message})});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'ارسال ناموفق بود');status.textContent='پیام با موفقیت ارسال شد.';box.value=''}catch(e){status.textContent='خطا: '+e.message}finally{btn.disabled=false}}
-function timeLabel(v){let n=Number(v);if(n>0&&n<1e12)n*=1000;return n?new Date(n).toLocaleString('fa-IR'):'زمان نامشخص'}
-async function loadMessages(){groupsEl.hidden=true;messagesEl.hidden=false;statusEl.textContent='در حال دریافت پیام‌ها...';try{let r=await fetch('/admin/messages');let d=await r.json();if(!r.ok)throw Error(d.error||'خطا');statusEl.textContent='تعداد پیام‌های ثبت‌شده: '+d.count+' (حداکثر ۵۰۰ پیام اخیر)';messagesEl.replaceChildren();if(!d.messages.length){messagesEl.innerHTML='<div class="empty">هنوز پیامی از گروه‌های شناسایی‌شده ثبت نشده است.</div>';return}for(const m of d.messages){const card=document.createElement('article');card.className='message';const meta=document.createElement('div');meta.className='meta';for(const v of [m.group_title,m.sender_name,m.sender_id?'آیدی: '+m.sender_id:'',timeLabel(m.time)]){if(!v)continue;const tag=document.createElement('span');tag.className='tag';tag.textContent=v;meta.appendChild(tag)}const body=document.createElement('div');body.className='body';body.textContent=m.text||'پیام بدون متن';card.append(meta,body);messagesEl.appendChild(card)}}catch(e){statusEl.textContent='خطا در دریافت پیام‌ها: '+e.message}}
-async function loadGroups(){messagesEl.hidden=true;groupsEl.hidden=false;statusEl.textContent='در حال دریافت گروه‌ها...';try{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),8000);let r=await fetch('/admin/groups?ts='+Date.now(),{cache:'no-store',signal:controller.signal});clearTimeout(timer);let d=await r.json();if(!r.ok)throw Error(d.error||'پاسخ سرور ناموفق بود');statusEl.textContent='تعداد گروه‌های شناسایی‌شده: '+d.count;groupsEl.replaceChildren();if(!d.groups||!d.groups.length){groupsEl.innerHTML='<div class="empty">هنوز گروهی از پیام‌های دریافتی شناسایی نشده است. بات باید داخل گروه پیام جدید دریافت کند.</div>';return}for(const g of d.groups){const p=document.createElement('p');p.className='message';p.textContent=g.title+' | پیام‌های دیده‌شده: '+g.messages_seen;groupsEl.appendChild(p)}}catch(e){statusEl.textContent=e.name==='AbortError'?'دریافت گروه‌ها بیش از ۸ ثانیه طول کشید؛ دوباره روی «فهرست گروه‌ها» بزن.':'خطا در دریافت گروه‌ها: '+e.message}}
-loadSendGroups();loadMessages();setInterval(()=>{if(!messagesEl.hidden)loadMessages();else if(!groupsEl.hidden)loadGroups();const sendGroup=document.getElementById('sendGroup');if(sendGroup&&sendGroup.options.length<=1)loadSendGroups()},10000);
-'''
+(async()=>{const box=document.getElementById('list');const r=await fetch('/admin/overview');const d=await r.json();
+if(!d.ok){box.textContent=d.error;return}box.replaceChildren();
+for(const g of d.groups){const p=document.createElement('p');p.textContent=g[0]+' — '+g[1]+' عضو ثبت‌شده';box.append(p)}
+if(!d.groups.length)box.textContent='هنوز گروهی ثبت نشده است.'})();'''
+
+
+@app.get("/admin/overview")
+@permission_required("view_stats")
+def admin_overview():
+    counts = dict(_settings_run("SELECT chat_id, COUNT(*) FROM guard_members GROUP BY chat_id", fetch=True) or [])
+    groups = [[group_label(chat), counts.get(chat, 0)] for chat in set(group_registry) | set(counts)]
+    return jsonify({"ok": True, "groups": sorted(groups, key=lambda g: -g[1])})
 
 
 @app.get("/admin")
@@ -1710,8 +2064,6 @@ CONTROL_BODY = r'''<section class="hero">
 <p>تنظیمات رفتار بات و دسترسی بخش‌ها. هر تغییر بلافاصله ذخیره می‌شود و بدون دیپلوی اعمال می‌شود.</p>
 <div class="who" id="who"></div>
 </section>
-<div class="stepper" aria-hidden="true"><span class="on"></span><span class="on"></span><span></span><span></span><span class="half"></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
-<p class="muted">پیشرفت ساخت پنل: ۴ بخش کامل و ۱ بخش نیمه‌کامل از ۱۱ بخش</p>
 <div id="storage" class="banner warn">در حال بررسی ذخیره‌سازی...</div>
 <section class="card">
 <h2>۵. تنظیمات عمومی و کنترل رفتار بات</h2>
@@ -1727,19 +2079,7 @@ CONTROL_BODY = r'''<section class="hero">
 <h2>ظاهر پنل</h2>
 <div class="row"><div><div class="label">حالت لیکوید گلس</div><div class="hint">شیشه‌ای با نور زنده، لبه براق و تب‌های کشدار. اگر خاموش کنی، ظاهر تخت و تیره می‌شود. این انتخاب فقط در همین مرورگر ذخیره می‌شود.</div></div><label class="switch"><input type="checkbox" data-look-toggle><span class="slider"></span></label></div>
 </section>
-<div class="sec">بخش‌های دیگر پنل</div>
-<div class="grid">
-<a class="card" href="/admin/users"><h2>۱. کاربران و دسترسی</h2><p class="muted">حساب مدیران، نقش‌ها و دسترسی هر بخش.</p><span class="chip green">مرحله ۱ — فعال</span></a>
-<a class="card" href="/admin/dashboard"><h2>۲. داشبورد و آمار کلی</h2><p class="muted">نمای کلی گروه، آمار پیام‌ها و کاربران فعال.</p><span class="chip green">مرحله ۲ — فعال</span></a>
-<a class="card" href="/admin/members"><h2>۳. مدیریت اعضای گروه</h2><p class="muted">فهرست، جستجو و فیلتر اعضا.</p><span class="chip green">مرحله ۳ — فعال</span></a>
-<a class="card" href="/admin/guard"><h2>۴. قفل‌ها و اخطارها</h2><p class="muted">قفل انواع پیام، اخطار و سقف بن.</p><span class="chip green">مرحله ۴ — فعال</span></a>
-<section class="card soon"><h2>۶. سرگرمی و گفت‌وگو</h2><p class="muted">فال، جوک، پاسخ‌های اختصاصی و مجوز هر نقش.</p><span class="chip">مرحله ۶</span></section>
-<section class="card soon"><h2>۷. تاریخچه پیام‌ها</h2><p class="muted">فیلتر، جستجو و پیام‌های ویرایش‌شده.</p><span class="chip">مرحله ۷</span></section>
-<section class="card soon"><h2>۸. پیام‌های پاک‌شده توسط ربات</h2><p class="muted">آمار حذف‌ها و دلیل هر حذف.</p><span class="chip">مرحله ۸</span></section>
-<section class="card soon"><h2>۹. گزارش فعالیت پنل</h2><p class="muted">تاریخچه ورود و تغییرات مدیران.</p><span class="chip">مرحله ۹</span></section>
-<section class="card soon"><h2>۱۰. شخصی‌سازی پنل</h2><p class="muted">ظاهر پنل و حالت شب.</p><span class="chip">مرحله ۱۰</span></section>
-<section class="card soon"><h2>۱۱. تایمر و زمان‌بندی</h2><p class="muted">ارسال خودکار پیام در زمان مشخص.</p><span class="chip">مرحله ۱۱</span></section>
-</div>'''
+'''
 CONTROL_SCRIPT = r'''
 const $ = id => document.getElementById(id);
 const BOOL_KEYS = ["replies_enabled", "group_replies_enabled", "private_replies_enabled", "dot_reply_enabled"];
@@ -2412,13 +2752,13 @@ def dashboard_api():
 
 MEMBERS_BODY = r'''<section class="card"><h2>۳. مدیریت اعضای گروه</h2>
 <p class="muted">اعضایی که بعد از نصب این نسخه پیام داده‌اند.</p>
-<input id="q" placeholder="جستجوی نام یا شناسه"><div id="status" class="muted"></div></section><div id="list"></div>'''
+<select id="g"><option value="">همه گروه‌ها</option></select><input id="q" placeholder="جستجوی نام یا شناسه"><div id="status" class="muted"></div></section><div id="list"></div>'''
 MEMBERS_SCRIPT = r'''
 let data=[];const q=document.getElementById('q'),list=document.getElementById('list'),st=document.getElementById('status');
 function el(t,x,c){const e=document.createElement(t);e.textContent=x;if(c)e.className=c;return e}
-function draw(){list.replaceChildren();for(const m of data.filter(m=>(m.name+m.user_id).includes(q.value))){
+function draw(){list.replaceChildren();for(const m of data.filter(m=>(m.name+m.user_id).includes(q.value)&&(!document.getElementById('g').value||m.chat_id===document.getElementById('g').value))){
 const c=el('section','','card');c.append(el('b',m.name+(m.owner?' (مالک)':'')+(m.banned?' — مسدود':'')+(m.exempt?' — معاف':'')),
-el('p','گروه …'+m.chat_id.slice(-6)+' | پیام: '+m.messages+' | اخطار: '+m.warnings+' | آخرین پیام: '+new Date(m.last_seen).toLocaleString('fa-IR')+' | شناسه: '+m.user_id,'muted'));
+el('p',m.group+' | پیام: '+m.messages+' | اخطار: '+m.warnings+' | آخرین پیام: '+new Date(m.last_seen).toLocaleString('fa-IR')+' | شناسه: '+m.user_id,'muted'));
 const nm=el('input','');nm.placeholder='اسم دلخواه برای این عضو';const sv=el('button','ذخیره اسم','btn small');sv.onclick=async()=>{await fetch('/admin/members/api/name',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:m.user_id,name:nm.value})});load()};c.append(nm,sv);
 const acts=m.owner?[['reset_owner','حذف مالکیت']]:[['warn_reset','صفر کردن اخطار و سکوت'],[m.exempt?'unexempt':'exempt',m.exempt?'لغو معافیت':'معاف کردن'],[m.banned?'unban':'ban',m.banned?'رفع مسدودی':'مسدود کردن']];
 for(const [a,label] of acts){const b=el('button',label,'btn small');let sure=false;b.onclick=async()=>{
@@ -2426,8 +2766,8 @@ if(['ban','reset_owner'].includes(a)&&!sure){sure=true;b.textContent='برای �
 const r=await fetch('/admin/members/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:m.chat_id,user_id:m.user_id,action:a})});
 const d=await r.json();await load();if(!d.ok)st.textContent=d.error};c.append(b)}list.append(c)}
 if(!data.length)list.append(el('p','هنوز عضوی ثبت نشده است.','muted'))}
-async function load(){const r=await fetch('/admin/members/api/list');const d=await r.json();if(!d.ok){st.textContent=d.error;return}data=d.members;st.textContent='تعداد: '+data.length;draw()}
-q.oninput=draw;load();'''
+async function load(){const r=await fetch('/admin/members/api/list');const d=await r.json();if(!d.ok){st.textContent=d.error;return}data=d.members;const gs=document.getElementById('g');for(const m of data)if(![...gs.options].some(o=>o.value===m.chat_id)){const o=document.createElement('option');o.value=m.chat_id;o.textContent=m.group;gs.append(o)}st.textContent='تعداد: '+data.length;draw()}
+q.oninput=draw;document.getElementById('g').onchange=draw;load();'''
 
 GUARD_BODY = r'''<section class="card"><h2>۴. قفل‌ها و اخطارها</h2>
 <p class="muted">قفل‌ها فقط در گروهی کار می‌کنند که مالک آن با نوشتن «مالکیت» ثبت شده باشد.</p>
@@ -2452,6 +2792,12 @@ GUARD_KEYS = ("lock_links", "lock_username", "lock_phone", "lock_forward", "lock
               "warn_action", "mute_minutes")
 
 
+try:
+    load_groups()
+except Exception:
+    log.exception("Could not restore the saved groups.")
+
+
 @app.get("/admin/members")
 @page_permission_required("view_members")
 def members_page():
@@ -2465,10 +2811,11 @@ def members_list():
     keys = ("chat_id", "user_id", "name", "messages", "warnings", "banned", "exempt", "last_seen")
     nick = dict(_settings_run("SELECT user_id, name FROM guard_names", fetch=True) or [])
     rows = _settings_run("SELECT chat_id, user_id, name, messages, warnings, banned, exempt, last_seen "
-                         "FROM guard_members ORDER BY last_seen DESC LIMIT 500", fetch=True) or []
+                         "FROM guard_members ORDER BY last_seen DESC LIMIT 2000", fetch=True) or []
     members = [dict(zip(keys, r), owner=owners.get(r[0]) == r[1]) for r in rows]
     for m in members:
         m["name"] = shown_name(m["user_id"], m["name"], nick)
+        m["group"] = group_label(m["chat_id"])
     return jsonify({"ok": True, "members": members})
 
 
@@ -2546,7 +2893,8 @@ def guard_save():
 MORE_BODY = r'''<section class="card"><h2>تنظیمات بیشتر</h2>
 <p>خوشامد (در اولین پیام هر عضو؛ {name} = اسم او)</p><textarea id="welcome" rows="2"></textarea>
 <p>قوانین گروه (با نوشتن «قوانین»)</p><textarea id="rules" rows="4"></textarea>
-<p>پاسخ‌های دلخواه، هر خط: سلام=درود</p><textarea id="replies" rows="4"></textarea>
+<p>پاسخ‌های دلخواه، هر خط: سلام=درود (چند خط با یک کلمه = انتخاب تصادفی؛ مثلاً حدیث=متن)</p><textarea id="replies" rows="4"></textarea>
+<p>فونت نوشتن ربات</p><select id="font"><option value="">معمولی</option><option value="broken">شکسته</option><option value="stretched">شکسته و کشیده</option></select>
 <p>حالت چت گوز</p><select id="mood"><option value="fun">شوخ</option><option value="polite">مودب</option><option value="fight">دعوایی</option><option value="random">یهو دعوایی شود (حدود ۱ از ۵)</option></select>
 <p>توضیح دلخواه درباره شخصیت و لحن</p><textarea id="persona" rows="3"></textarea>
 <p>قفل شبانه، ساعت شروع و پایان (۰ تا ۲۳، خالی = خاموش)</p><input id="night_from" type="number" min="0" max="23"><input id="night_to" type="number" min="0" max="23">
@@ -2554,7 +2902,7 @@ MORE_BODY = r'''<section class="card"><h2>تنظیمات بیشتر</h2>
 <button class="btn primary" type="button" id="save">ذخیره</button><div id="status" class="muted"></div></section>
 <section class="card"><h2>پیام‌های حذف‌شده توسط ربات</h2><div id="list"></div></section>'''
 MORE_SCRIPT = r'''
-const keys=['welcome','rules','replies','night_from','night_to','flood','mood','persona'],$=i=>document.getElementById(i);
+const keys=['welcome','rules','replies','night_from','night_to','flood','mood','persona','font'],$=i=>document.getElementById(i);
 (async()=>{const d=await (await fetch('/admin/more/api')).json();if(!d.ok){$('status').textContent=d.error;return}
 for(const k of keys)$(k).value=d.settings[k];
 for(const r of d.deleted){const p=document.createElement('p');p.textContent=new Date(r[0]*1000).toLocaleString('fa-IR')+' | '+r[1]+' | '+r[3]+' : '+r[2];$('list').append(p)}
@@ -2580,7 +2928,7 @@ def more_state():
 @permission_required("change_settings")
 def more_save():
     data = request.get_json(silent=True) or {}
-    clean = {k: str(data.get(k) or "").strip()[:2000] for k in EXTRA_DEFAULTS}
+    clean = {k: str(data.get(k) or "").strip()[:30000 if k == "replies" else 2000] for k in EXTRA_DEFAULTS}
     for key, top in (("night_from", 23), ("night_to", 23), ("flood", 30)):
         if clean[key] and not (clean[key].isdecimal() and int(clean[key]) <= top):
             return jsonify({"ok": False, "error": "عدد واردشده معتبر نیست"}), 400
@@ -2726,7 +3074,7 @@ const $=i=>document.getElementById(i);let reply='',last='';
 function el(c,t){const e=document.createElement('div');e.className=c;if(t)e.textContent=t;return e}
 async function load(){const d=await (await fetch('/admin/chat/api?chat_id='+encodeURIComponent($('group').value))).json();
 if(!d.ok){$('status').textContent=d.error;return}
-if(!$('group').options.length)for(const g of d.groups){const o=document.createElement('option');o.value=g[0];o.textContent=g[1];$('group').append(o)}
+for(const g of d.groups)if(![...$('group').options].some(o=>o.value===g[0])){const o=document.createElement('option');o.value=g[0];o.textContent=g[1];$('group').append(o)}
 const sig=JSON.stringify(d.messages);if(sig===last)return;last=sig;const box=$('box'),down=box.scrollHeight-box.scrollTop-box.clientHeight<80||!box.children.length;box.replaceChildren();
 const by={};for(const m of d.messages)by[m.id]=m;
 for(const m of d.messages){const row=el('row'+(m.bot?' me':'')),b=el('bub');b.append(el('nm',m.name));
@@ -2762,7 +3110,17 @@ def chat_data():
                          "WHERE chat_id = %s ORDER BY ts DESC LIMIT 200", (chat,), fetch=True) or []
     messages = [{"ts": r[0], "id": r[1], "name": shown_name(r[2], r[3], nick), "body": r[4], "reply": r[5],
                  "bot": r[6]} for r in reversed(list(rows))]
-    return jsonify({"ok": True, "groups": [[i, "گروه …" + i[-6:]] for i in ids], "messages": messages})
+    owners = {r[0] for r in _settings_run("SELECT user_id FROM guard_owner", fetch=True) or []}
+    labels = []
+    for i in ids:
+        if is_group_chat(i):
+            labels.append([i, "👥 " + group_label(i)])
+            continue
+        who = _settings_run("SELECT user_id, name FROM guard_chatlog WHERE chat_id = %s AND from_bot = 0 "
+                            "ORDER BY ts DESC LIMIT 1", (i,), fetch=True)
+        user, name = who[0] if who else (i, i)
+        labels.append([i, "👤 پیوی " + shown_name(user, name, nick) + (" (مالک گروه)" if user in owners else "")])
+    return jsonify({"ok": True, "groups": labels, "messages": messages})
 
 
 @app.post("/admin/chat/api")
@@ -2795,6 +3153,31 @@ def member_name():
     if user and name:
         _settings_run("INSERT INTO guard_names (user_id, name) VALUES (%s, %s)", (user, name))
     return jsonify({"ok": True})
+
+
+STATS_BODY = r'''<section class="card"><h2>گزارش‌های تخلف</h2><div id="reports"></div></section>'''
+STATS_SCRIPT = r'''
+(async()=>{const box=document.getElementById('reports');const d=await (await fetch('/admin/stats/api')).json();if(!d.ok){box.textContent=d.error;return}
+for(const r of d.reports){const p=document.createElement('p');p.textContent=r[1]+' از '+r[2]+' گزارش داد: '+r[3];box.append(p)}if(!d.reports.length)box.textContent='گزارشی نیست.'})();'''
+STATS_HTML = _panel_page("گزارش تخلف", "stats", STATS_BODY, STATS_SCRIPT)
+
+
+@app.get("/admin/stats")
+@page_permission_required("change_settings")
+def stats_page():
+    return STATS_HTML, 200, {"Cache-Control": "no-store"}
+
+
+@app.get("/admin/stats/api")
+@permission_required("change_settings")
+def stats_data():
+    nick = dict(_settings_run("SELECT user_id, name FROM guard_names", fetch=True) or [])
+    top = _settings_run("SELECT user_id, name, messages FROM guard_members ORDER BY messages DESC LIMIT 10", fetch=True)
+    days = _settings_run("SELECT ts / 86400, COUNT(*) FROM guard_chatlog WHERE from_bot = 0 AND ts > %s "
+                         "GROUP BY ts / 86400 ORDER BY 1", (int(time.time()) - 7 * 86400,), fetch=True)
+    reports = _settings_run("SELECT ts, reporter, target, body FROM guard_reports ORDER BY ts DESC LIMIT 50", fetch=True)
+    return jsonify({"ok": True, "top": [[shown_name(r[0], r[1], nick), r[2]] for r in top or []],
+                    "days": [list(r) for r in days or []], "reports": [list(r) for r in reports or []]})
 
 
 @app.get("/")
