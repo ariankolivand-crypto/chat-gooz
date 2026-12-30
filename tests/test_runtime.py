@@ -62,6 +62,7 @@ def test_postgres_failure_never_falls_back_to_sqlite(monkeypatch):
         pass
     else:
         raise AssertionError("PostgreSQL outage should be raised, not redirected to SQLite")
+    monkeypatch.setattr(message_log, "_db_url", "")
     assert not any(
         row["userId"] == "no-fallback-user"
         for row in message_log._list_messages(limit=500)
