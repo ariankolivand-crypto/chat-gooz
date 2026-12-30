@@ -27,6 +27,6 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q .
       - name: Validate Gunicorn configuration
-        run: python -c "import gunicorn.conf"
+        run: gunicorn --check-config -c gunicorn.conf.py main:app
       - name: Run runtime and panel tests
         run: pytest -q
