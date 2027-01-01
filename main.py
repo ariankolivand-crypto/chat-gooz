@@ -436,7 +436,6 @@ SETTING_DEFAULTS = {
     "answer_threshold": 0.48,         # minimum similarity needed for an FAQ answer
     "lock_links": False, "lock_username": False, "lock_phone": False,
     "lock_forward": False, "lock_media": False, "lock_sticker": False,
-    "lock_photo": False, "lock_video": False, "lock_voice": False, "lock_file": False, "lock_gif": False, "lock_music": False, "lock_english": False, "lock_reply": False, "lock_edit": False, "lock_number": False, "lock_hashtag": False, "lock_emoji": False, "lock_poll": False,
     "warn_limit": 3,                  # warnings before the penalty; 0 = no penalty
     "warn_action": "mute",            # "mute", "kick" or "ban"
     "mute_minutes": 10,
@@ -725,7 +724,7 @@ def styled(text):
 
 
 def api(method, payload=None):
-    if method == "sendMessage" and payload and payload.get("text") and not payload.get("metadata"):
+    if method == "sendMessage" and payload and payload.get("text"):
         payload = {**payload, "text": styled(payload["text"])}
     if not TOKEN:
         raise RuntimeError("RUBIKA_BOT_TOKEN is not configured")
@@ -997,7 +996,8 @@ def record_group_if_present(update, msg, chat_id):
 def save_group(chat_id):
     info = group_registry.get(str(chat_id))
     if not info:
-        return    try:
+        return
+    try:
         _settings_run("INSERT INTO guard_groups (chat_id, data) VALUES (%s, %s) "
                       "ON CONFLICT (chat_id) DO UPDATE SET data = EXCLUDED.data",
                       (str(chat_id), json.dumps(info, ensure_ascii=False, default=str)))
@@ -1090,9 +1090,6 @@ def _guard_init():
     _settings_run("CREATE TABLE IF NOT EXISTS guard_affection (chat_id TEXT, sender TEXT, target TEXT, "
                   "total INTEGER NOT NULL, PRIMARY KEY (chat_id, sender, target))")
     _settings_run("CREATE TABLE IF NOT EXISTS guard_optout (user_id TEXT PRIMARY KEY)")
-    _settings_run("CREATE TABLE IF NOT EXISTS guard_closed (chat_id TEXT PRIMARY KEY, until_ts BIGINT NOT NULL)")
-    _settings_run("CREATE TABLE IF NOT EXISTS guard_texts (chat_id TEXT, name TEXT, value TEXT, PRIMARY KEY (chat_id, name))")
-    _settings_run("CREATE TABLE IF NOT EXISTS guard_timers (name TEXT PRIMARY KEY, value TEXT, until_ts BIGINT)")
     _settings_run("CREATE TABLE IF NOT EXISTS guard_extra (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
     _settings_run("CREATE TABLE IF NOT EXISTS guard_deleted (ts BIGINT, chat_id TEXT, name TEXT, body TEXT, reason TEXT)")
 
@@ -1124,23 +1121,6 @@ def lock_violation(msg, text):
         return "آیدی"
     if settings["lock_phone"] and PHONE_PATTERN.search(plain):
         return "شماره تلفن"
-    attached = msg.get("file") or msg.get("file_inline")
-    if attached:
-        ext = str(attached.get("file_name") or "").rsplit(".", 1)[-1].lower()
-        kind = {"jpg": "photo", "jpeg": "photo", "png": "photo", "webp": "photo", "mp4": "video", "mov": "video",
-                "mkv": "video", "ogg": "voice", "oga": "voice", "mp3": "music", "m4a": "music",
-                "gif": "gif"}.get(ext, "file")
-        if settings["lock_" + kind]:
-            return {"photo": "عکس", "video": "ویدیو", "voice": "ویس", "music": "آهنگ", "gif": "گیف",
-                    "file": "فایل"}[kind]
-    checks = (("english", "متن انگلیسی", re.search(r"[A-Za-z]{2,}", re.sub(r"@\w+", "", text))),
-              ("reply", "ریپلای", msg.get("reply_to_message_id")), ("edit", "ویرایش", msg.get("_edited")),
-              ("number", "عدد", re.search(r"\d", plain)), ("hashtag", "هشتگ", "#" in text),
-              ("emoji", "ایموجی", re.search("[\U0001F300-\U0001FAFF\u2600-\u27BF]", text)),
-              ("poll", "نظرسنجی", msg.get("poll")))
-    for key, label, found in checks:
-        if settings["lock_" + key] and found:
-            return label
     if settings["lock_sticker"] and msg.get("sticker"):
         return "استیکر"
     if settings["lock_media"] and (msg.get("file") or msg.get("file_inline")):
@@ -1557,18 +1537,11 @@ def crush_meter(chat, text, message_id, user, name, replied):
 
 def guard_chat(chat, text, message_id, name, first, user="", replied=""):
     """Welcome, rules, custom replies and fun. Returns True when something was answered."""
-    mine = group_texts(chat)
-    cfg, word = {**extra_get(), **mine}, normalize(text)
-    if word and mine.get("cmd:" + word):
-        _guard_say(chat, fill_tags(chat, mine["cmd:" + word], name), message_id)
-        return True
-    if word == "لینک" and mine.get("link"):
-        _guard_say(chat, "🔗 " + mine["link"], message_id)
-        return True
+    cfg, word = extra_get(), normalize(text)
     if first and cfg["welcome"]:
-        _guard_say(chat, fill_tags(chat, cfg["welcome"], name))
+        _guard_say(chat, cfg["welcome"].replace("{name}", str(name)))
     if word == "قوانین" and cfg["rules"]:
-        _guard_say(chat, fill_tags(chat, cfg["rules"], name), message_id)
+        _guard_say(chat, cfg["rules"], message_id)
         return True
     if crush_meter(chat, text, message_id, user, name, replied):
         return True
@@ -1658,389 +1631,10 @@ def guard_chat(chat, text, message_id, name, first, user="", replied=""):
     return False
 
 
-LOCK_NAMES = {"لینک": "lock_links", "آیدی": "lock_username", "فوروارد": "lock_forward",
-              "شماره تلفن": "lock_phone", "استیکر": "lock_sticker", "عکس": "lock_photo", "ویدیو": "lock_video", "ویس": "lock_voice", "فایل": "lock_file", "گیف": "lock_gif", "آهنگ": "lock_music", "انگلیسی": "lock_english", "ریپلای": "lock_reply", "ویرایش": "lock_edit", "عدد": "lock_number", "هشتگ": "lock_hashtag", "ایموجی": "lock_emoji", "نظرسنجی": "lock_poll"}
-
-
-TEXT_KEYS = {"خوشامدگویی": "welcome", "قوانین": "rules", "خداحافظی": "goodbye", "لینک": "link"}
-WEEKDAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
-
-
-def group_texts(chat):
-    """Texts this group's owner set from inside the group; they override the panel's shared ones."""
-    return dict(_settings_run("SELECT name, value FROM guard_texts WHERE chat_id = %s", (chat,), fetch=True) or [])
-
-
-def jalali(day):
-    offsets = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
-    gy, gm, gd = day.year, day.month, day.day
-    gy2 = gy + 1 if gm > 2 else gy
-    days = 355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400 + gd + offsets[gm - 1]
-    jy = -1595 + 33 * (days // 12053)
-    days %= 12053
-    jy += 4 * (days // 1461)
-    days %= 1461
-    if days > 365:
-        jy += (days - 1) // 365
-        days = (days - 1) % 365
-    jm, jd = (1 + days // 31, 1 + days % 31) if days < 186 else (7 + (days - 186) // 30, 1 + (days - 186) % 30)
-    return "%d/%02d/%02d" % (jy, jm, jd)
-
-
-def fill_tags(chat, template, name):
-    now = datetime.now(timezone(timedelta(hours=3, minutes=30)))
-    values = {"#اسم_کاربر": str(name), "{name}": str(name), "#اسم_گروه": group_label(chat),
-              "#ساعت": now.strftime("%H:%M"), "#تاریخ_میلادی": now.strftime("%Y-%m-%d"),
-              "#تاریخ": jalali(now), "#هفته": WEEKDAYS[now.weekday()],
-              "#لینک_گروه": group_texts(chat).get("link", ""), "#عدد_تصادفی": str(uuid.uuid4().int % 10)}
-    for tag, value in values.items():
-        template = template.replace(tag, value)
-    return template
-
-
-def apply_timers():
-    rows = _settings_run("SELECT name, value FROM guard_timers WHERE until_ts <= %s", (int(time.time()),), fetch=True)
-    for key, value in rows or []:
-        save_settings({key: value == "1"})
-        _settings_run("DELETE FROM guard_timers WHERE name = %s", (key,))
-
-
-def text_command(chat, text, message_id, actor):
-    """Owner commands that carry a text or a duration."""
-    word = normalize(text)
-    say = lambda answer: _guard_say(chat, answer, message_id) or True
-    setting = re.match(r"^\s*(تنظیم|حذف|ریست)\s+(خوشامدگویی|قوانین|خداحافظی|لینک)(?:\s+(.+?))?\s*$", text, re.S)
-    night = re.match(r"^قفل شبانه (?:(\d{1,2}) تا (\d{1,2})|خاموش)$", word)
-    timed = re.match(r"^(.+?) (\d+) ?(دقیقه|ساعت|روز)?$", word)
-    lock = None
-    if timed:
-        for name, key in LOCK_NAMES.items():
-            n = normalize(name)
-            if timed.group(1) in (n + " قفل", "قفل " + n):
-                lock = (name, key)
-    if not (setting or night or lock or word == normalize("لیست تایمر")):
-        return False
-    if actor != guard_owner_of(chat):
-        return say("این کار فقط از مالک برمی‌آید.")
-    if setting:
-        verb, what, value = setting.groups()
-        key = TEXT_KEYS[what]
-        if verb == "تنظیم" and not value:
-            return say("بعد از دستور، متن را هم بنویسید.")
-        _settings_run("DELETE FROM guard_texts WHERE chat_id = %s AND name = %s", (chat, key))
-        if verb == "تنظیم":
-            _settings_run("INSERT INTO guard_texts (chat_id, name, value) VALUES (%s, %s, %s)",
-                          (chat, key, value[:2000]))
-        return say("✅ %s %s شد." % (what, "تنظیم" if verb == "تنظیم" else "حذف"))
-    if night:
-        start, end = night.group(1), night.group(2)
-        if start and not (int(start) < 24 and int(end) < 24):
-            return say("ساعت باید بین ۰ تا ۲۳ باشد.")
-        cfg = {**extra_get(), "night_from": str(int(start)) if start else "",
-               "night_to": str(int(end)) if start else ""}
-        _settings_run("INSERT INTO guard_extra (id, data) VALUES (1, %s) ON CONFLICT (id) DO UPDATE "
-                      "SET data = EXCLUDED.data", (json.dumps(cfg, ensure_ascii=False),))
-        return say("🌙 قفل شبانه %s." % ("از %s تا %s تنظیم شد" % (start, end) if start else "خاموش شد"))
-    if lock:
-        minutes = min(int(timed.group(2)) * {"ساعت": 60, "روز": 1440}.get(timed.group(3), 1), 525600)
-        _settings_run("DELETE FROM guard_timers WHERE name = %s", (lock[1],))
-        _settings_run("INSERT INTO guard_timers (name, value, until_ts) VALUES (%s, %s, %s)",
-                      (lock[1], "1" if get_settings()[lock[1]] else "0", int(time.time()) + minutes * 60))
-        save_settings({lock[1]: True})
-        return say("⏱ قفل %s برای %s دقیقه فعال شد." % (lock[0], minutes))
-    rows = _settings_run("SELECT name, until_ts FROM guard_timers", fetch=True) or []
-    names = {v: k for k, v in LOCK_NAMES.items()}
-    return say("⏱ تایمرها\n" + ("\n".join("قفل %s: %s دقیقه مانده" % (names.get(k, k), max(0, int(u - time.time()) // 60))
-                                          for k, u in rows) or "تایمری نیست."))
-
-
-def rule_command(chat, text, message_id, actor):
-    """Warning limit, penalty, word filter and list reset, typed inside the group."""
-    word = normalize(text)
-    limit = re.match(r"^تنظیم (اخطار|سکوت) (\d+)$", word)
-    penalty = re.match(r"^تنظیم مجازات (سکوت|کیک|اخراج|بن)$", word)
-    flt = re.match(r"^\s*(فیلتر|حذف فیلتر)\s+(.+?)\s*$", text)
-    reset = word in ("پاکسازی لیست فیلتر", "پاکسازی لیست اخطار", "پاکسازی لیست سکوت")
-    if not (limit or penalty or flt or reset or word == normalize("لیست فیلتر")):
-        return False
-    say = lambda answer: _guard_say(chat, answer, message_id) or True
-    if actor != guard_owner_of(chat):
-        return say("این کار فقط از مالک برمی‌آید.")
-    try:
-        if limit:
-            key = "warn_limit" if limit.group(1) == "اخطار" else "mute_minutes"
-            save_settings({key: int(limit.group(2))})
-            return say("✅ تنظیم شد.")
-    except (ValueError, TypeError):
-        return say("عدد واردشده مجاز نیست.")
-    if penalty:
-        save_settings({"warn_action": {"سکوت": "mute", "بن": "ban"}.get(penalty.group(1), "kick")})
-        return say("✅ مجازات: %s" % penalty.group(1))
-    if flt:
-        value = normalize(flt.group(2))[:50]
-        _settings_run("DELETE FROM guard_words WHERE word = %s", (value,))
-        if flt.group(1) == "فیلتر" and value:
-            _settings_run("INSERT INTO guard_words (word) VALUES (%s)", (value,))
-        return say("✅ فهرست فیلتر به‌روز شد.")
-    if reset:
-        if word.endswith("فیلتر"):
-            _settings_run("DELETE FROM guard_words")
-        elif word.endswith("اخطار"):
-            _settings_run("UPDATE guard_members SET warnings = 0 WHERE chat_id = %s", (chat,))
-        else:
-            _settings_run("DELETE FROM guard_mutes WHERE chat_id = %s", (chat,))
-        return say("🧹 انجام شد.")
-    rows = _settings_run("SELECT word FROM guard_words ORDER BY word LIMIT 100", fetch=True) or []
-    return say("🚫 کلمه‌های فیلتر\n" + ("\n".join(r[0] for r in rows) or "خالی است."))
-
-
-_reset_asked = {}
-
-
-def tool_command(chat, msg, text, message_id, actor):
-    """Tag, pin, the group's own commands and reset."""
-    word = normalize(text)
-    say = lambda answer: _guard_say(chat, answer, message_id) or True
-    define = re.match(r"^\s*تعریف دستور\s+([^=]+?)\s*=\s*(.+?)\s*$", text, re.S)
-    remove = re.match(r"^حذف دستور (.+)$", word)
-    tag = word in ("تگ", "تگ همه", "تگ ادمین")
-    pin = word in ("سنجاق", "پین")
-    if not (define or remove or tag or pin or word in ("لیست دستور", "ریست گروه", "تایید ریست")):
-        return False
-    if pin:
-        replied = str(msg.get("reply_to_message_id") or "")
-        if not replied:
-            return say("روی پیام مورد نظر ریپلای کنید.")
-        try:
-            api("pinChatMessage", {"chat_id": chat, "message_id": replied})
-        except Exception:
-            log.warning("Pin request was rejected.")
-            return say("روبیکا اجازه سنجاق نداد.")
-        return say("📌 سنجاق شد.")
-    if tag:
-        table = "guard_admins" if word == "تگ ادمین" else "guard_members"
-        ids = [r[0] for r in _settings_run("SELECT user_id FROM " + table + " WHERE chat_id = %s", (chat,),
-                                           fetch=True) or []][:30]
-        names = dict(_settings_run("SELECT user_id, name FROM guard_members WHERE chat_id = %s", (chat,), fetch=True) or [])
-        nick = dict(_settings_run("SELECT user_id, name FROM guard_names", fetch=True) or [])
-        body, parts = "", []
-        for user in ids:
-            label = re.sub(r"[^\w\s]", "", shown_name(user, names.get(user, user), nick)).strip() or "عضو"
-            parts.append({"type": "MentionText", "from_index": len(body), "length": len(label),
-                          "mention_text_user_id": user})
-            body += label + "، "
-        if not parts:
-            return say("هنوز کسی برای تگ ثبت نشده است.")
-        try:
-            api("sendMessage", {"chat_id": chat, "text": body, "metadata": {"meta_data_parts": parts}})
-        except Exception:
-            log.exception("Tag message failed.")
-            return say("تگ انجام نشد.")
-        return True
-    if actor != guard_owner_of(chat):
-        return say("این کار فقط از مالک برمی‌آید.")
-    if define or remove:
-        name = "cmd:" + normalize(define.group(1) if define else remove.group(1))
-        _settings_run("DELETE FROM guard_texts WHERE chat_id = %s AND name = %s", (chat, name))
-        if define:
-            _settings_run("INSERT INTO guard_texts (chat_id, name, value) VALUES (%s, %s, %s)",
-                          (chat, name, define.group(2)[:1500]))
-        return say("✅ دستور %s شد." % ("ذخیره" if define else "حذف"))
-    if word == "لیست دستور":
-        names = [k[4:] for k in group_texts(chat) if k.startswith("cmd:")]
-        return say("📋 دستورهای گروه\n" + ("\n".join(names) or "خالی است."))
-    if word == "ریست گروه":
-        _reset_asked[chat] = time.time()
-        return say("متن‌ها، دستورها، اخطارها و سکوت‌های این گروه پاک می‌شود. برای تأیید: تایید ریست")
-    if time.time() - _reset_asked.pop(chat, 0) > 60:
-        return say("اول بنویسید: ریست گروه")
-    for table in ("guard_texts", "guard_mutes", "guard_closed"):
-        _settings_run("DELETE FROM " + table + " WHERE chat_id = %s", (chat,))
-    _settings_run("UPDATE guard_members SET warnings = 0 WHERE chat_id = %s", (chat,))
-    return say("🧹 گروه ریست شد.")
-
-
-_join_cache = {}       # (channel, user) -> (time, not_joined)
-_admin_actions = {}    # (chat, admin) -> times of punishing commands
-
-
-def not_joined(channel, user):
-    """True only when Rubika clearly says the user is not a member; any doubt means False."""
-    if channel.startswith("g0"):   # a required group: members are those the bot has seen writing there
-        return not _settings_run("SELECT 1 FROM guard_members WHERE chat_id = %s AND user_id = %s AND banned = 0",
-                                 (channel, user), fetch=True)
-    seen, result = _join_cache.get((channel, user), (0, False))
-    if time.time() - seen < (600 if not result else 30):
-        return result
-    result = False
-    try:
-        answer = api("getChatMember", {"chat_id": channel, "user_id": user}) or {}
-        data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
-        member = data.get("chat_member") or data.get("member") or data
-        status = str(member.get("status") or "").lower()
-        result = member.get("is_member") is False or status in ("left", "kicked", "notmember", "not_member")
-    except Exception as exc:
-        log.warning("Membership check failed: %s", type(exc).__name__ + " " + str(exc)[:100])
-    _join_cache[(channel, user)] = (time.time(), result)
-    return result
-
-
-def security_command(chat, text, message_id, actor):
-    word = normalize(text)
-    say = lambda answer: _guard_say(chat, answer, message_id) or True
-    switch = re.match(r"^(ضد تبچی|ضد خیانت) (روشن|خاموش)$", word)
-    channel = re.match(r"^\s*تنظیم عضویت\s+([cg]0\w+)\s*$", text)
-    if not (switch or channel or word in ("عضویت اجباری خاموش", "لیست کانال", "شناسه گروه")):
-        return False
-    if actor != guard_owner_of(chat):
-        return say("این کار فقط از مالک برمی‌آید.")
-    if word == "شناسه گروه":
-        return say(chat)
-    if channel and channel.group(1) == chat:
-        return say("گروه اجباری نمی‌تواند خود همین گروه باشد.")
-    if word == "لیست کانال":
-        rows = _settings_run("SELECT DISTINCT chat_id FROM guard_chatlog WHERE chat_id LIKE %s", ("c0%",), fetch=True)
-        return say("📢 کانال‌های دیده‌شده\n" + ("\n".join(r[0] for r in rows or []) or
-                   "هنوز کانالی دیده نشده؛ ربات را ادمین کانال کنید و در کانال پست بگذارید."))
-    if switch:
-        name, value = ("adbot" if switch.group(1) == "ضد تبچی" else "betrayal"), switch.group(2) == "روشن"
-    else:
-        name, value = "channel", channel.group(1) if channel else ""
-    _settings_run("DELETE FROM guard_texts WHERE chat_id = %s AND name = %s", (chat, name))
-    if value:
-        _settings_run("INSERT INTO guard_texts (chat_id, name, value) VALUES (%s, %s, %s)",
-                      (chat, name, "1" if value is True else value))
-    return say("✅ انجام شد.")
-
-
-def betrayal_check(chat, actor, text, message_id):
-    """A bot admin who punishes too much in a short time loses the role."""
-    word = normalize(text).split()
-    if not word or word[0] not in ("حذف", "اخطار", "سکوت", "گروه", "گپ") or actor == guard_owner_of(chat):
-        return False
-    if not group_texts(chat).get("betrayal"):
-        return False
-    recent = [t for t in _admin_actions.get((chat, actor), []) if time.time() - t < 600] + [time.time()]
-    _admin_actions[(chat, actor)] = recent
-    if len(recent) <= 10:
-        return False
-    _settings_run("DELETE FROM guard_admins WHERE chat_id = %s AND user_id = %s", (chat, actor))
-    _settings_run("UPDATE guard_members SET exempt = 0 WHERE chat_id = %s AND user_id = %s", (chat, actor))
-    _guard_say(chat, "🛡 ضد خیانت: دستورهای پشت سر هم زیاد بود؛ مقام ادمین ربات برداشته شد.", message_id)
-    return True
-
-
-def security_check(chat, user, text, message_id, first, name):
-    """Advertising accounts and forced channel membership, for ordinary members."""
-    options = group_texts(chat)
-    if options.get("adbot") and first and (LINK_PATTERN.search(text) or re.search(r"@\w{4,}", text)):
-        try:
-            guard_delete(chat, message_id, name, text, "ضد تبچی")
-            api("banChatMember", {"chat_id": chat, "user_id": user})
-            api("unbanChatMember", {"chat_id": chat, "user_id": user})
-        except Exception:
-            log.exception("Anti advertiser action failed.")
-        return True
-    if options.get("channel") and not_joined(options["channel"], user):
-        try:
-            guard_delete(chat, message_id, name, text, "عضویت اجباری")
-            _guard_say(chat, "%s، اول باید %s" % (name, "در گروه اصلی عضو شوید و آنجا یک پیام بفرستید."
-                      if options["channel"].startswith("g0") else "عضو کانال گروه شوید."))
-        except Exception:
-            log.exception("Forced membership action failed.")
-        return True
-    return False
-
-
-def manage_command(chat, msg, text, message_id, actor):
-    """In-group management words for the owner and bot admins. True when handled."""
-    if betrayal_check(chat, actor, text, message_id) or security_command(chat, text, message_id, actor):
-        return True
-    if tool_command(chat, msg, text, message_id, actor) or rule_command(chat, text, message_id, actor) or text_command(chat, text, message_id, actor):
-        return True
-    word = normalize(text)
-    is_owner = actor == guard_owner_of(chat)
-    where = " WHERE chat_id = %s AND user_id = %s"
-    say = lambda answer: _guard_say(chat, answer, message_id) or True
-    for name, key in LOCK_NAMES.items():
-        n = normalize(name)
-        on = word in (n + " قفل", "قفل " + n)
-        if on or word in (n + " باز", "باز کردن " + n):
-            if not is_owner:
-                return say("قفل‌ها فقط با مالک است.")
-            save_settings({key: on})
-            return say("%s قفل %s %s شد." % ("🔒" if on else "🔓", name, "فعال" if on else "غیرفعال"))
-    if word == normalize("لیست قفل"):
-        now = get_settings()
-        return say("\n".join("%s %s" % ("🔒" if now[k] else "🔓", n) for n, k in LOCK_NAMES.items()))
-    closed = re.match(r"^(?:گروه|گپ) بسته(?: (\d+) ?(دقیقه|ساعت|روز)?)?$", word)
-    if closed or word in ("گروه باز", "باز گروه", "گپ باز"):
-        _settings_run("DELETE FROM guard_closed WHERE chat_id = %s", (chat,))
-        if not closed:
-            return say("🔓 گروه باز شد.")
-        size = {"ساعت": 60, "روز": 1440}.get(closed.group(2), 1)
-        minutes = min(int(closed.group(1)) * size, 525600) if closed.group(1) else 525600
-        _settings_run("INSERT INTO guard_closed (chat_id, until_ts) VALUES (%s, %s)",
-                      (chat, int(time.time()) + minutes * 60))
-        return say("🔒 گروه بسته شد. برای باز کردن: گروه باز")
-    bulk = re.match(r"^حذف (\d+)$", word)
-    if bulk:
-        rows = _settings_run("SELECT message_id FROM guard_chatlog WHERE chat_id = %s AND message_id <> %s "
-                             "AND message_id <> '' ORDER BY ts DESC, LENGTH(message_id) DESC, message_id DESC LIMIT %s",
-                             (chat, str(message_id), min(int(bulk.group(1)), 50)), fetch=True) or []
-        done = 0
-        for (mid,) in rows:
-            try:
-                api("deleteMessage", {"chat_id": chat, "message_id": mid})
-                _settings_run("DELETE FROM guard_chatlog WHERE chat_id = %s AND message_id = %s", (chat, mid))
-                done += 1
-            except Exception:
-                log.warning("Bulk delete skipped one message.")
-        return say("🗑 %s پیام حذف شد." % done)    lists = {"لیست سکوت": "SELECT g.name FROM guard_mutes m JOIN guard_members g ON g.chat_id = m.chat_id "
-                          "AND g.user_id = m.user_id WHERE m.chat_id = %%s AND m.until_ts > %d" % time.time(),
-             "لیست اخطار": "SELECT name FROM guard_members WHERE chat_id = %s AND warnings > 0",
-             "لیست ادمین": "SELECT g.name FROM guard_admins a JOIN guard_members g ON g.chat_id = a.chat_id "
-                           "AND g.user_id = a.user_id WHERE a.chat_id = %s",
-             "لیست بن": "SELECT name FROM guard_members WHERE chat_id = %s AND banned = 1",
-             "لیست معاف": "SELECT name FROM guard_members WHERE chat_id = %s AND exempt = 1"}
-    if word in lists:
-        rows = _settings_run(lists[word], (chat,), fetch=True) or []
-        return say("📋 %s\n%s" % (word, "\n".join(r[0] for r in rows[:50]) or "خالی است."))
-    if word == "امار گروه" or word == normalize("آمار گروه"):
-        row = _settings_run("SELECT COUNT(*), COALESCE(SUM(messages), 0) FROM guard_members WHERE chat_id = %s",
-                            (chat,), fetch=True)[0]
-        return say("📊 اعضای ثبت‌شده: %s\nپیام‌ها: %s" % (row[0], row[1]))
-    actions = {normalize(a): a for a in ("حذف سکوت", "رفع بن", "انبن", "تعداد اخطار", "حذف اخطار", "معاف",
-                                         "حذف معاف", "انتقال مالکیت")}
-    action = actions.get(word)
-    target, name = message_author(chat, str(msg.get("reply_to_message_id") or ""))
-    if not action or not target:
-        return False
-    if action == "حذف سکوت":
-        _settings_run("DELETE FROM guard_mutes" + where, (chat, target))
-    elif action == "حذف اخطار":
-        _settings_run("UPDATE guard_members SET warnings = 0" + where, (chat, target))
-    elif action == "تعداد اخطار":
-        return say("⚠️ اخطارهای %s: %s" % (name, _guard_member(chat, target)[0]))
-    elif not is_owner:
-        return say("این کار فقط از مالک برمی‌آید.")
-    elif action in ("رفع بن", "انبن"):
-        try:
-            api("unbanChatMember", {"chat_id": chat, "user_id": target})
-        except Exception:
-            return say("انجام نشد.")
-        _settings_run("UPDATE guard_members SET banned = 0" + where, (chat, target))
-    elif action in ("معاف", "حذف معاف"):
-        _settings_run("UPDATE guard_members SET exempt = %s" + where, (int(action == "معاف"), chat, target))
-    else:
-        _settings_run("UPDATE guard_owner SET user_id = %s WHERE chat_id = %s", (target, chat))
-    return say("✅ %s برای %s انجام شد." % (action, name))
-
-
 def guard_command(chat, msg, text, message_id, actor):
     """Owner commands sent as a reply. Returns True when the text was a command."""
     words = normalize(text).split()
-    if not words or words[0] not in ("حذف", "اخطار", "سکوت", "بن", "کیک", "کیل", "اخراج", "آزاد", "ادمین", "برکنار"):
+    if not words or words[0] not in ("حذف", "اخطار", "سکوت", "بن", "آزاد", "ادمین", "برکنار"):
         return False
     command = words[0]
     if len(words) > (2 if command == "سکوت" else 1) or (len(words) == 2 and not words[1].isdecimal()):
@@ -2083,13 +1677,6 @@ def guard_command(chat, msg, text, message_id, actor):
             _guard_mute(chat, target, minutes)
             _settings_run("UPDATE guard_members SET exempt = 0" + where, (chat, target))
             _guard_say(chat, "🔇 %s برای %s دقیقه سکوت شد." % (name, minutes))
-        elif command in ("کیک", "کیل", "اخراج"):
-            api("banChatMember", {"chat_id": chat, "user_id": target})
-            api("unbanChatMember", {"chat_id": chat, "user_id": target})   # removed, may join again
-            _guard_say(chat, "🚪 %s اخراج شد." % name, message_id)
-            goodbye = group_texts(chat).get("goodbye")
-            if goodbye:
-                _guard_say(chat, fill_tags(chat, goodbye, name))
         elif command == "بن":
             api("banChatMember", {"chat_id": chat, "user_id": target})
             _settings_run("UPDATE guard_members SET banned = 1" + where, (chat, target))
@@ -2107,15 +1694,12 @@ def guard_command(chat, msg, text, message_id, actor):
 def guard_process(chat_id, sender_id, sender_name, msg, text, message_id, edited=False):
     """Handles ownership and locks. Returns True when the message needs no other reply."""
     chat, user = str(chat_id), str(sender_id)
-    if edited:
-        msg = {**msg, "_edited": True}
     if str(msg.get("sender_type") or "").lower() == "bot":
         return False
     if not is_group_chat(chat):   # keep private messages so the panel can answer them
         if not edited:
             chat_log(chat, message_id, user, sender_name, text or "[فایل/رسانه]", msg.get("reply_to_message_id"))
         return False
-    apply_timers()
     now = datetime.now(timezone.utc).isoformat()
     count = 0 if edited else 1
     first = not _settings_run("SELECT 1 FROM guard_members WHERE chat_id = %s AND user_id = %s",
@@ -2155,25 +1739,14 @@ def guard_process(chat_id, sender_id, sender_name, msg, text, message_id, edited
 
     owner = guard_owner_of(chat)
     if (not edited and owner and (owner == user or is_guard_admin(chat, user))
-            and (manage_command(chat, msg, text, message_id, user)
-                 or guard_command(chat, msg, text, message_id, user))):
+            and guard_command(chat, msg, text, message_id, user)):
         return True
     # Without a registered owner nothing is deleted, so the owner can never be punished by mistake.
     if not owner or owner == user:
         return False if edited else guard_chat(chat, text, message_id, sender_name, first, user,
                                                    str(msg.get("reply_to_message_id") or ""))
     _, exempt_now, known_name = _guard_member(chat, user)
-    if not exempt_now and message_id and not is_guard_admin(chat, user):
-        if security_check(chat, user, text, message_id, first, known_name):
-            return True
     if not exempt_now and message_id:
-        if _settings_run("SELECT 1 FROM guard_closed WHERE chat_id = %s AND until_ts > %s",
-                         (chat, int(time.time())), fetch=True):
-            try:
-                guard_delete(chat, message_id, known_name, text, "گروه بسته")
-            except Exception:
-                log.exception("Could not delete a message in a closed group.")
-            return True
         cfg = extra_get()
         hour = datetime.now(timezone(timedelta(hours=3, minutes=30))).hour
         if night_now(cfg, hour):
@@ -2995,7 +2568,8 @@ def users_update():
         return jsonify({"ok": False, "error": "تغییری برای ذخیره وجود ندارد"}), 400
     columns = ", ".join(column + " = %s" for column in changes)
     _settings_run(
-        "UPDATE panel_users SET " + columns + ", updated_at = %s WHERE username = %s",        tuple(changes.values()) + (datetime.now(timezone.utc).isoformat(), username))
+        "UPDATE panel_users SET " + columns + ", updated_at = %s WHERE username = %s",
+        tuple(changes.values()) + (datetime.now(timezone.utc).isoformat(), username))
     labels = {"role": "نقش", "disabled": "وضعیت", "password_hash": "رمز"}
     changed = [labels[name] for name in ("role", "disabled", "password_hash") if name in changes]
     log_panel_action("user_updated", "%s: %s" % (username, "، ".join(changed)))
@@ -3204,7 +2778,7 @@ GUARD_BODY = r'''<section class="card"><h2>۴. قفل‌ها و اخطارها</
 <button class="btn primary small" type="button" id="saveWords">ذخیره کلمه‌ها</button>
 <div id="status" class="muted"></div></section>'''
 GUARD_SCRIPT = r'''
-const names={lock_links:'قفل لینک',lock_username:'قفل آیدی (@)',lock_phone:'قفل شماره تلفن',lock_forward:'قفل فوروارد',lock_media:'قفل عکس و فایل',lock_sticker:'قفل استیکر',lock_photo:'قفل عکس',lock_video:'قفل ویدیو',lock_voice:'قفل ویس',lock_file:'قفل فایل',lock_gif:'قفل گیف',lock_music:'قفل آهنگ',lock_english:'قفل انگلیسی',lock_reply:'قفل ریپلای',lock_edit:'قفل ویرایش',lock_number:'قفل عدد',lock_hashtag:'قفل هشتگ',lock_emoji:'قفل ایموجی',lock_poll:'قفل نظرسنجی'};
+const names={lock_links:'قفل لینک',lock_username:'قفل آیدی (@)',lock_phone:'قفل شماره تلفن',lock_forward:'قفل فوروارد',lock_media:'قفل عکس و فایل',lock_sticker:'قفل استیکر'};
 const st=document.getElementById('status'),lim=document.getElementById('limit');
 async function save(k,v){const r=await fetch('/admin/guard/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({[k]:v})});const d=await r.json();st.textContent=d.ok?'ذخیره شد':d.error;return d.ok}
 (async()=>{const d=await (await fetch('/admin/guard/api/state')).json();if(!d.ok){st.textContent=d.error;return}
@@ -3214,7 +2788,7 @@ lim.value=d.settings.warn_limit;lim.onchange=()=>save('warn_limit',Number(lim.va
 
 MEMBERS_HTML = _panel_page("اعضای گروه", "members", MEMBERS_BODY, MEMBERS_SCRIPT)
 GUARD_HTML = _panel_page("قفل‌ها و اخطارها", "guard", GUARD_BODY, GUARD_SCRIPT)
-GUARD_KEYS = ("lock_links", "lock_username", "lock_phone", "lock_forward", "lock_media", "lock_sticker", "warn_limit", "lock_photo", "lock_video", "lock_voice", "lock_file", "lock_gif", "lock_music", "lock_english", "lock_reply", "lock_edit", "lock_number", "lock_hashtag", "lock_emoji", "lock_poll",
+GUARD_KEYS = ("lock_links", "lock_username", "lock_phone", "lock_forward", "lock_media", "lock_sticker", "warn_limit",
               "warn_action", "mute_minutes")
 
 
